@@ -1,5 +1,7 @@
-# Sample spec for M1. Schema is finalised with the Story model in M1;
-# this file mirrors the fields described in PLAN.md §6.
+# Sample spec for M1. The schema is validated by the Story model in
+# src/webtest_agent/models.py and mirrors the fields described in PLAN.md §6.
+# `${BASE_URL}` is resolved from the environment or .env; `{{...}}` test-data
+# placeholders are left untouched so secrets never reach the LLM.
 id: login-smoke
 title: Registered user can log in
 base_url: ${BASE_URL}
