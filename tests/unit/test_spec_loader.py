@@ -1,0 +1,159 @@
+"""Unit tests for loading and validating story specs."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from webtest_agent.spec_loader import SpecError, load_spec, load_spec_text
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SAMPLE_SPEC = REPO_ROOT / "specs" / "example_login.yaml"
+
+
+def spec_yaml(*, acceptance_criteria: str | None = None, **overrides: str) -> str:
+    values = {
+        "id": "login-smoke",
+        "title": "Registered user can log in",
+        "base_url": "http://localhost:5173",
+        "user_story": "As a registered user I want to log in.",
+    }
+    values.update(overrides)
+    lines = [f"{key}: {value}" for key, value in values.items()]
+    lines.append("acceptance_criteria:")
+    if acceptance_criteria is None:
+        lines.append("  - id: ac-1")
+        lines.append("    criterion: Valid credentials log in.")
+    else:
+        lines.append(acceptance_criteria)
+    return "\n".join(lines) + "\n"
+
+
+def test_loads_the_sample_spec() -> None:
+    story = load_spec(SAMPLE_SPEC, env={"BASE_URL": "http://localhost:5173"})
+
+    assert story.id == "login-smoke"
+    assert story.title == "Registered user can log in"
+    assert story.base_url == "http://localhost:5173"
+    assert [criterion.id for criterion in story.acceptance_criteria] == ["ac-1", "ac-2", "ac-3"]
+    assert story.tags == ["smoke", "auth"]
+
+
+def test_test_data_placeholders_are_preserved_verbatim() -> None:
+    story = load_spec(
+        SAMPLE_SPEC,
+        env={
+            "BASE_URL": "http://localhost:5173",
+            "TEST_USERNAME": "real-user@example.com",
+            "TEST_PASSWORD": "real-secret",
+        },
+    )
+
+    assert story.test_data["username"] == "{{TEST_USERNAME}}"
+    assert story.test_data["password"] == "{{TEST_PASSWORD}}"
+    assert story.test_data["invalid_password"] == "{{TEST_PASSWORD}}_wrong"
+    assert "real-secret" not in story.model_dump_json()
+    assert "real-user@example.com" not in story.model_dump_json()
+
+
+def test_expands_environment_references() -> None:
+    story = load_spec_text(
+        spec_yaml(base_url="${APP_ORIGIN}/login"),
+        env={"APP_ORIGIN": "http://localhost:5173"},
+    )
+
+    assert story.base_url == "http://localhost:5173/login"
+
+
+def test_expands_references_nested_in_test_data() -> None:
+    text = spec_yaml() + "test_data:\n  tenant: ${TENANT}\n"
+
+    story = load_spec_text(text, env={"TENANT": "acme"})
+
+    assert story.test_data == {"tenant": "acme"}
+
+
+def test_missing_environment_variable_is_reported_with_its_location() -> None:
+    with pytest.raises(SpecError) as excinfo:
+        load_spec_text(spec_yaml(base_url="${BASE_URL}"), env={})
+
+    message = str(excinfo.value)
+    assert "base_url" in message
+    assert "BASE_URL" in message
+    assert "not set" in message
+
+
+def test_dotenv_file_is_used_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("BASE_URL", raising=False)
+    (tmp_path / ".env").write_text("BASE_URL=http://localhost:5173\n", encoding="utf-8")
+    spec_path = tmp_path / "spec.yaml"
+    spec_path.write_text(spec_yaml(base_url="${BASE_URL}"), encoding="utf-8")
+
+    story = load_spec(spec_path)
+
+    assert story.base_url == "http://localhost:5173"
+
+
+def test_rejects_unknown_fields() -> None:
+    with pytest.raises(SpecError) as excinfo:
+        load_spec_text(spec_yaml(unexpected="typo"), env={})
+
+    assert "unexpected" in str(excinfo.value)
+
+
+def test_rejects_missing_required_fields() -> None:
+    text = spec_yaml()
+    text = text.replace("title: Registered user can log in\n", "")
+
+    with pytest.raises(SpecError) as excinfo:
+        load_spec_text(text, env={})
+
+    assert "title: Field required" in str(excinfo.value)
+
+
+def test_rejects_duplicate_acceptance_criterion_ids() -> None:
+    text = spec_yaml(
+        acceptance_criteria=(
+            "  - id: ac-1\n"
+            "    criterion: First.\n"
+            "  - id: ac-1\n"
+            "    criterion: Second."
+        )
+    )
+
+    with pytest.raises(SpecError, match="duplicate acceptance criterion"):
+        load_spec_text(text, env={})
+
+
+def test_rejects_invalid_yaml() -> None:
+    with pytest.raises(SpecError, match="Invalid YAML"):
+        load_spec_text("id: [unclosed", env={})
+
+
+def test_rejects_an_empty_spec() -> None:
+    with pytest.raises(SpecError, match="is empty"):
+        load_spec_text("\n# only a comment\n", env={})
+
+
+def test_rejects_a_non_mapping_spec() -> None:
+    with pytest.raises(SpecError, match="must be a YAML mapping"):
+        load_spec_text("- just\n- a list\n", env={})
+
+
+def test_reports_the_source_path_in_validation_errors(tmp_path: Path) -> None:
+    spec_path = tmp_path / "broken.yaml"
+    spec_path.write_text(spec_yaml(base_url="not-a-url"), encoding="utf-8")
+
+    with pytest.raises(SpecError) as excinfo:
+        load_spec(spec_path, env={})
+
+    assert str(spec_path) in str(excinfo.value)
+
+
+def test_missing_file_raises_a_spec_error(tmp_path: Path) -> None:
+    with pytest.raises(SpecError, match="Spec file not found"):
+        load_spec(tmp_path / "missing.yaml", env={})

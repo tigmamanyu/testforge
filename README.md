@@ -13,7 +13,8 @@ Everything runs locally except the Gemini API calls.
 
 ## Status
 
-Project skeleton only. The modules are built milestone by milestone; see `PLAN.md` §6.
+M1 is complete: Pydantic models, environment/dotenv settings, and the story spec loader
+(with unit tests). The remaining modules are built milestone by milestone; see `PLAN.md` §6.
 
 ## Requirements
 
