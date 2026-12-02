@@ -1,0 +1,31 @@
+{
+  "name": "webtest-agent",
+  "description": "A terminal-driven AI agent that functionally tests a web application from a user story and acceptance criteria, using a real browser.",
+  "version": "0.1.0",
+  "protocolVersion": "0.2.0",
+  "url": "http://localhost",
+  "preferredTransport": "JSONRPC",
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false,
+    "stateTransitionHistory": false
+  },
+  "defaultInputModes": ["text/plain", "application/json"],
+  "defaultOutputModes": ["application/json", "text/plain"],
+  "skills": [
+    {
+      "id": "generate-test-cases",
+      "name": "Generate test cases",
+      "description": "Turns a user story and acceptance criteria into structured, reviewable test cases.",
+      "tags": ["testing", "generation"],
+      "examples": ["Generate test cases for the login user story."]
+    },
+    {
+      "id": "execute-test-cases",
+      "name": "Execute test cases",
+      "description": "Drives a real browser through approved test cases and records evidence for each assertion.",
+      "tags": ["testing", "browser", "playwright"],
+      "examples": ["Run the approved login smoke tests."]
+    }
+  ]
+}

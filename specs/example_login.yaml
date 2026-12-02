@@ -1,0 +1,23 @@
+# Sample spec for M1. Schema is finalised with the Story model in M1;
+# this file mirrors the fields described in PLAN.md §6.
+id: login-smoke
+title: Registered user can log in
+base_url: ${BASE_URL}
+user_story: |
+  As a registered user
+  I want to log in with my email address and password
+  So that I can reach my dashboard
+acceptance_criteria:
+  - id: ac-1
+    criterion: Entering valid credentials navigates to the dashboard.
+  - id: ac-2
+    criterion: The dashboard shows the signed-in user's email address.
+  - id: ac-3
+    criterion: Entering an invalid password shows an error message and stays on the login page.
+test_data:
+  username: "{{TEST_USERNAME}}"
+  password: "{{TEST_PASSWORD}}"
+  invalid_password: "{{TEST_PASSWORD}}_wrong"
+tags:
+  - smoke
+  - auth

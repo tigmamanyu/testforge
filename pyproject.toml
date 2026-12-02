@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "webtest-agent"
+version = "0.1.0"
+description = "A local, terminal-driven AI agent that functionally tests a web application from a user story and audits its own behaviour with agentest."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "playwright>=1.47",
+    "langgraph>=0.2.60",
+    "langchain-core>=0.3.0",
+    "langchain-google-genai>=2.0.0",
+    "pydantic>=2.8",
+    "pyyaml>=6.0",
+    "rich>=13.7",
+    "typer>=0.12",
+    "opentelemetry-sdk>=1.27",
+    "opentelemetry-exporter-otlp-proto-http>=1.27",
+]
+
+[project.optional-dependencies]
+# Pinned to the latest upstream tag at setup time. agentest is only needed for
+# `webtest-agent audit`, so it lives in an extra instead of the base install.
+audit = [
+    "agentest-ai @ git+https://github.com/srpadmanabhuni/agentest.git@v3.8.0",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+webtest-agent = "webtest_agent.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["webtest_agent"]
