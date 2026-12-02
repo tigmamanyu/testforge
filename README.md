@@ -15,8 +15,10 @@ Everything runs locally except the Gemini API calls.
 
 M1 is complete: Pydantic models, environment/dotenv settings, and the story spec loader
 (with unit tests). M2 is complete: a sync Playwright session with tracing and the browser
-action tools, covered by integration tests against a local fixture app. The remaining
-modules are built milestone by milestone; see `PLAN.md` §6.
+action tools. M3 is complete: compact, budgeted page observations (URL, title, ARIA snapshot,
+visible alerts, recent console/network errors) and deterministic assertion tools, covered by
+unit and integration tests against a local fixture app. The remaining modules are built
+milestone by milestone; see `PLAN.md` §6.
 
 ## Requirements
 

@@ -1,0 +1,141 @@
+"""Integration tests for deterministic assertions (M3)."""
+
+from __future__ import annotations
+
+import pytest
+
+from webtest_agent.browser.assertions import Assertions
+from webtest_agent.browser.session import BrowserSession
+from webtest_agent.browser.tools import BrowserTools
+
+pytestmark = pytest.mark.integration
+
+
+def test_assert_url_contains_equals_and_regex(browser_session: BrowserSession) -> None:
+    tools = BrowserTools(browser_session)
+    assertions = Assertions(browser_session)
+    tools.navigate("/index.html")
+    actual = browser_session.current_url
+    assert actual is not None
+
+    assert assertions.assert_url("index.html").passed is True
+    assert assertions.assert_url(actual, mode="equals").passed is True
+    assert assertions.assert_url(r"/index\.html$", mode="regex").passed is True
+
+    failed = assertions.assert_url("dashboard.html")
+    assert failed.passed is False
+    assert failed.error is None
+    assert "does not match" in failed.evidence
+
+
+def test_assert_url_rejects_bad_patterns(browser_session: BrowserSession) -> None:
+    assertions = Assertions(browser_session)
+
+    bad_regex = assertions.assert_url("[", mode="regex")
+    assert bad_regex.passed is False
+    assert bad_regex.error is not None
+
+    bad_mode = assertions.assert_url("anything", mode="starts-with")  # type: ignore[arg-type]
+    assert bad_mode.passed is False
+    assert bad_mode.error is not None
+
+
+def test_assert_visible_and_not_visible(browser_session: BrowserSession) -> None:
+    tools = BrowserTools(browser_session)
+    assertions = Assertions(browser_session)
+    tools.navigate("/login.html")
+
+    assert assertions.assert_visible("#login").passed is True
+
+    hidden = assertions.assert_visible("#error")
+    assert hidden.passed is False
+    assert hidden.error is None
+    assert "not visible" in hidden.evidence
+
+    assert assertions.assert_not_visible("#error").passed is True
+    assert assertions.assert_not_visible("#missing").passed is True
+
+    tools.click("#login")
+    tools.wait_for("#error", state="visible")
+
+    assert assertions.assert_visible("#error").passed is True
+    assert assertions.assert_not_visible("#error").passed is False
+
+
+def test_assert_visible_accepts_any_visible_match(browser_session: BrowserSession) -> None:
+    browser_session.page.set_content(
+        '<p class="item" hidden>hidden</p><p class="item">shown</p>'
+    )
+    assertions = Assertions(browser_session)
+
+    assert assertions.assert_visible(".item").passed is True
+    assert assertions.assert_not_visible(".item").passed is False
+
+
+def test_assert_text_contains_equals_and_regex(browser_session: BrowserSession) -> None:
+    tools = BrowserTools(browser_session)
+    assertions = Assertions(browser_session)
+    tools.navigate("/dashboard.html?username=alice&role=admin")
+
+    assert assertions.assert_text("#welcome", "Welcome, alice").passed is True
+    assert assertions.assert_text("#welcome", "Welcome, alice", mode="equals").passed is True
+    assert assertions.assert_text("#welcome", r"Welcome, \w+", mode="regex").passed is True
+
+    failed = assertions.assert_text("#welcome", "Welcome, bob")
+    assert failed.passed is False
+    assert failed.error is None
+    assert "does not match" in failed.evidence
+
+
+def test_assert_text_reports_missing_elements_and_bad_selectors(
+    browser_session: BrowserSession,
+) -> None:
+    browser_session.page.set_content("<h1>Ready</h1>")
+    assertions = Assertions(browser_session)
+
+    missing = assertions.assert_text("#missing", "anything")
+    assert missing.passed is False
+    assert missing.error is None
+    assert "no element matches" in missing.evidence
+
+    bad = assertions.assert_text("[", "anything")
+    assert bad.passed is False
+    assert bad.error is not None
+
+
+def test_assert_count(browser_session: BrowserSession) -> None:
+    tools = BrowserTools(browser_session)
+    assertions = Assertions(browser_session)
+    tools.navigate("/index.html")
+
+    assert assertions.assert_count("a", 1).passed is True
+    assert assertions.assert_count("body", 1).passed is True
+
+    failed = assertions.assert_count("a", 2)
+    assert failed.passed is False
+    assert failed.error is None
+    assert "found 1" in failed.evidence
+
+
+def test_assertions_poll_for_late_content(browser_session: BrowserSession) -> None:
+    page = browser_session.page
+    page.set_content("<div id='target'></div>")
+    page.evaluate(
+        "setTimeout(() => { document.getElementById('target').textContent = 'ready'; }, 100)"
+    )
+    assertions = Assertions(browser_session)
+
+    result = assertions.assert_text("#target", "ready", timeout_ms=2000)
+
+    assert result.passed is True
+    assert result.duration_ms >= 100
+
+
+def test_assertions_stop_polling_after_the_timeout(browser_session: BrowserSession) -> None:
+    browser_session.page.set_content("<div id='target'>nope</div>")
+    assertions = Assertions(browser_session)
+
+    result = assertions.assert_text("#target", "ready", timeout_ms=300)
+
+    assert result.passed is False
+    assert result.error is None
