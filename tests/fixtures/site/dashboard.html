@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Dashboard - WebTest Fixture</title>
+  </head>
+  <body>
+    <h1 id="welcome">Welcome</h1>
+    <p id="role-line">Role: user</p>
+    <a id="logout-link" href="index.html">Log out</a>
+
+    <script>
+      const params = new URLSearchParams(window.location.search);
+      const username = params.get("username") || "guest";
+      const role = params.get("role") || "user";
+      document.getElementById("welcome").textContent = `Welcome, ${username}`;
+      document.getElementById("role-line").textContent = `Role: ${role}`;
+    </script>
+  </body>
+</html>

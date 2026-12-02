@@ -14,7 +14,9 @@ Everything runs locally except the Gemini API calls.
 ## Status
 
 M1 is complete: Pydantic models, environment/dotenv settings, and the story spec loader
-(with unit tests). The remaining modules are built milestone by milestone; see `PLAN.md` §6.
+(with unit tests). M2 is complete: a sync Playwright session with tracing and the browser
+action tools, covered by integration tests against a local fixture app. The remaining
+modules are built milestone by milestone; see `PLAN.md` §6.
 
 ## Requirements
 
@@ -76,7 +78,9 @@ ruff check .        # lint
 pytest              # unit + integration tests (no live LLM calls)
 ```
 
-Integration tests drive a small static fixture app under `tests/fixtures/site/`.
+Integration tests drive a small static fixture app under `tests/fixtures/site/`. The browser
+layer uses sync Playwright throughout; each test case gets a fresh browser context with
+tracing enabled.
 
 ## Layout
 

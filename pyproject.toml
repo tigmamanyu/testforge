@@ -46,6 +46,9 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-q"
+markers = [
+    "integration: drives a real browser against the local static fixture site",
+]
 
 [tool.ruff]
 line-length = 100

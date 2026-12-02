@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Log in - WebTest Fixture</title>
+  </head>
+  <body>
+    <h1>Log in</h1>
+    <form id="login-form" action="dashboard.html" method="get">
+      <label for="username">Username</label>
+      <input id="username" name="username" autocomplete="off" />
+
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" />
+
+      <label for="role">Role</label>
+      <select id="role" name="role">
+        <option value="user">User</option>
+        <option value="admin">Admin</option>
+      </select>
+
+      <button id="login" type="submit">Sign in</button>
+      <p id="error" role="alert" hidden>Username and password are required.</p>
+    </form>
+
+    <script>
+      // Tiny client-side validation so a submit can either navigate or show
+      // an error; both paths are exercised by the integration tests.
+      document.getElementById("login-form").addEventListener("submit", (event) => {
+        const username = document.getElementById("username").value.trim();
+        const password = document.getElementById("password").value;
+        if (!username || !password) {
+          event.preventDefault();
+          document.getElementById("error").hidden = false;
+        }
+      });
+    </script>
+  </body>
+</html>
