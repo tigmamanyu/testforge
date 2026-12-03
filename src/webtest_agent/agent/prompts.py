@@ -1,0 +1,353 @@
+"""Prompts for the single-test-case agent loop (M5).
+
+The loop sends three things to Gemini:
+
+1. a static system prompt (:data:`SYSTEM_PROMPT`) with the working rules, the
+   evidence rule and the ``finish`` contract;
+2. a case brief built once per test case (:func:`build_case_prompt`);
+3. a step message with the latest observation and a short history of what was
+   already tried (:func:`build_step_prompt`).
+
+Everything here is pure string handling, so it can be tested without a browser
+or an API key. The builders accept an optional
+:class:`~webtest_agent.safety.redact.SecretRedactor` and redact the finished
+text; a secret that slipped into a test-data file therefore still cannot reach
+the model. Real credentials are never rendered: the brief shows the
+``{{TEST_*}}`` placeholders that browser tools substitute at typing time.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Final
+
+from webtest_agent.models import TestCase
+from webtest_agent.safety.redact import SecretRedactor
+
+if TYPE_CHECKING:
+    from webtest_agent.config import Settings
+
+FINISH_TOOL_NAME: Final = "finish"
+FINISH_TOOL_DESCRIPTION: Final = (
+    "End the test case. Use verdict 'pass' only when every numbered expected "
+    "outcome has at least one passing assertion; otherwise use 'fail'. The reason "
+    "cites the assertion evidence, or the blocker that prevented verification."
+)
+
+BROWSER_TOOL_NAMES: Final = (
+    "navigate",
+    "click",
+    "fill",
+    "select",
+    "press_key",
+    "wait_for",
+    "screenshot",
+)
+ASSERTION_TOOL_NAMES: Final = (
+    "assert_url",
+    "assert_visible",
+    "assert_not_visible",
+    "assert_text",
+    "assert_count",
+)
+
+DEFAULT_MAX_HISTORY_ENTRIES: Final = 12
+DEFAULT_MAX_ARGUMENT_CHARS: Final = 160
+DEFAULT_MAX_SUMMARY_CHARS: Final = 240
+MAX_TEST_DATA_VALUE_CHARS: Final = 200
+NEAR_LIMIT_THRESHOLD: Final = 3
+_ELLIPSIS: Final = "..."
+
+SYSTEM_PROMPT: Final = """\
+You are webtest-agent, a careful QA engineer driving a real Chromium browser to \
+check one test case. On every turn you receive a compact observation of the \
+current page and must reply with exactly one tool call.
+
+WORKING RULES
+- Make exactly one tool call per turn. Never narrate an action without calling \
+the matching tool.
+- Base every decision on the observation. The PAGE (ARIA) section lists what a \
+user can see and interact with; choose selectors from it.
+- Prefer stable selectors such as role=button[name="Sign in"] or text=Sign in \
+when the snapshot offers a name; fall back to an element id only when needed.
+- After acting, read the next observation before deciding what to do. Do not \
+assume an action worked.
+- If a tool returns an error, change your approach. Do not repeat an identical \
+failing call more than twice.
+- If content is still rendering, use assert_* with timeout_ms or wait_for rather \
+than guessing or clicking blind.
+- If the PAGE (ARIA) section is marked truncated, the rest of the page is hidden \
+from you; use targeted selectors or assertions instead of assuming an element is \
+absent.
+- Never ask questions. No human is available while a test runs.
+
+TOOLS
+- Page actions: navigate, click, fill, select, press_key, wait_for.
+- navigate accepts an absolute URL on an allowed host or a path relative to the \
+base URL.
+- Evidence: assert_url, assert_visible, assert_not_visible, assert_text, \
+assert_count.
+- screenshot saves a file for the harness and is not visible to you; do not call \
+it.
+
+EVIDENCE AND ASSERTIONS
+- Only the deterministic assert_* tools produce evidence. Your own reading of \
+the page is not evidence.
+- Assertions are cheap; use them often and assert exactly what each expected \
+outcome requires.
+- Use the narrowest assertion that proves the outcome. For text, "contains" is \
+usually right; use "equals" for exact headings and "regex" for patterns.
+- Pass outcome=<number> on every assert_* call: the number of the expected \
+outcome it proves. An assertion without an outcome cannot count toward a pass.
+- Every numbered expected outcome in the test brief needs at least one passing \
+assertion before the test can pass.
+
+FINISHING
+- End the test by calling finish(verdict, reason). verdict is "pass" or "fail".
+- "pass" requires a passing assertion for every expected outcome. The runtime \
+rejects a premature pass and tells you what is missing; treat that message as \
+another observation and keep working.
+- "fail" is correct when the application does not meet an expected outcome, or \
+when a guardrail or repeated tool failure stops you. Cite the assertion evidence \
+or the blocking error in reason.
+- Keep reason to one or two sentences: what was verified and, for a failure, \
+what went wrong.
+- Do not finish while you still have a clear next action; do finish before the \
+step limit forces the run to stop.
+
+SAFETY
+- Credentials are placeholders: {{TEST_USERNAME}} and {{TEST_PASSWORD}}. Pass \
+the placeholder text to fill; the tool substitutes the real value. Never type, \
+guess or print a real credential, and never put one in reason or an argument.
+- Stay on the allowed hosts shown in the brief. Off-host navigation is blocked.
+- Destructive actions (delete, pay, send, publish, ...) are blocked by design. \
+If the test cannot be completed without one, finish with "fail" and say so; do \
+not look for a workaround.
+- Test data is the only data you may type. Do not invent credentials or personal \
+details.
+"""
+
+
+class PromptConfigError(ValueError):
+    """Raised when prompt limits are invalid."""
+
+
+def _clip(text: str, limit: int) -> str:
+    """Return ``text`` capped at ``limit`` characters, marking the cut."""
+    if len(text) <= limit:
+        return text
+    if limit <= len(_ELLIPSIS):
+        return text[:limit]
+    return text[: limit - len(_ELLIPSIS)] + _ELLIPSIS
+
+
+def _one_line(text: str) -> str:
+    """Collapse arbitrary text to a single, trimmed line."""
+    return " ".join(text.split())
+
+
+def _redacted(text: str, redactor: SecretRedactor | None) -> str:
+    return redactor.redact(text) if redactor is not None else text
+
+
+@dataclass(frozen=True, slots=True)
+class PromptConfig:
+    """Limits that keep the per-step prompt small.
+
+    ``max_steps`` mirrors ``Settings.max_steps_per_test``; the history limits
+    cap what is echoed back after each tool call so a long run cannot grow the
+    prompt without bound.
+    """
+
+    max_steps: int = 25
+    max_history_entries: int = DEFAULT_MAX_HISTORY_ENTRIES
+    max_argument_chars: int = DEFAULT_MAX_ARGUMENT_CHARS
+    max_summary_chars: int = DEFAULT_MAX_SUMMARY_CHARS
+
+    def __post_init__(self) -> None:
+        if self.max_steps < 1:
+            raise PromptConfigError("max_steps must be at least 1")
+        if self.max_history_entries < 1:
+            raise PromptConfigError("max_history_entries must be at least 1")
+        if self.max_argument_chars < 1:
+            raise PromptConfigError("max_argument_chars must be at least 1")
+        if self.max_summary_chars < 1:
+            raise PromptConfigError("max_summary_chars must be at least 1")
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> PromptConfig:
+        """Build a config whose step budget matches the runtime settings."""
+        return cls(max_steps=settings.max_steps_per_test)
+
+
+@dataclass(frozen=True, slots=True)
+class StepNote:
+    """One completed step, in the form shown back to the model.
+
+    The graph builds these from tool and assertion results. ``summary`` should
+    carry the useful part of the result (assertion evidence, the first error
+    line, or the new URL) rather than a raw dump.
+    """
+
+    tool: str
+    arguments: Mapping[str, Any] = field(default_factory=dict)
+    ok: bool = True
+    summary: str = ""
+
+
+def build_system_prompt(*, redactor: SecretRedactor | None = None) -> str:
+    """Return the static system prompt, optionally redacted."""
+    return _redacted(SYSTEM_PROMPT, redactor)
+
+
+def format_expected_outcomes(expected: Sequence[str]) -> str:
+    """Render the numbered expected outcomes the model must cover."""
+    if not expected:
+        return "None."
+    return "\n".join(f"{index}. {item}" for index, item in enumerate(expected, start=1))
+
+
+def format_test_data(
+    data: Mapping[str, Any],
+    *,
+    redactor: SecretRedactor | None = None,
+) -> str:
+    """Render test data as ``- key: value`` lines.
+
+    Values keep their ``{{TEST_*}}`` placeholders; browser tools substitute the
+    real secrets only at typing time. Each value is clipped so one oversized
+    entry cannot dominate the prompt.
+    """
+    if not data:
+        return "(none)"
+    lines: list[str] = []
+    for key, value in data.items():
+        if isinstance(value, str):
+            rendered = value
+        else:
+            rendered = json.dumps(value, ensure_ascii=False, default=str)
+        # Keep string values byte-for-byte: they are typed into the app, so
+        # collapsing whitespace here would change the test data.
+        lines.append(f"- {key}: {_clip(rendered, MAX_TEST_DATA_VALUE_CHARS)}")
+    return _redacted("\n".join(lines), redactor)
+
+
+def build_case_prompt(
+    case: TestCase,
+    *,
+    base_url: str | None = None,
+    allowed_hosts: Sequence[str] = (),
+    redactor: SecretRedactor | None = None,
+) -> str:
+    """Render the test-case brief sent once at the start of a test."""
+    lines = [
+        f"TEST CASE {case.id}: {case.title}",
+        "",
+        f"GOAL: {case.goal}",
+        "",
+        "PRECONDITIONS:",
+    ]
+    if case.preconditions:
+        lines.extend(f"{index}. {item}" for index, item in enumerate(case.preconditions, start=1))
+    else:
+        lines.append("None.")
+
+    lines.extend(
+        [
+            "",
+            "EXPECTED OUTCOMES (each needs a passing assertion):",
+            format_expected_outcomes(case.expected),
+            "",
+            "TEST DATA (placeholders are substituted by the tools):",
+            format_test_data(case.data, redactor=redactor),
+        ]
+    )
+    if base_url:
+        lines.extend(["", f"BASE URL: {base_url}"])
+    if allowed_hosts:
+        lines.extend(["", f"ALLOWED HOSTS: {', '.join(allowed_hosts)}"])
+    return _redacted("\n".join(lines), redactor)
+
+
+def format_history(
+    notes: Sequence[StepNote],
+    *,
+    config: PromptConfig | None = None,
+    redactor: SecretRedactor | None = None,
+) -> str:
+    """Render recent steps as compact, one-line entries.
+
+    Only the most recent ``config.max_history_entries`` entries are shown; an
+    omitted marker tells the model that earlier context was dropped.
+    """
+    cfg = config or PromptConfig()
+    if not notes:
+        return "None yet."
+
+    visible = list(notes)[-cfg.max_history_entries :]
+    omitted = len(notes) - len(visible)
+    lines: list[str] = []
+    if omitted:
+        lines.append(f"({omitted} earlier step(s) omitted)")
+
+    for number, note in enumerate(visible, start=omitted + 1):
+        arguments = ""
+        if note.arguments:
+            arguments = _clip(
+                json.dumps(note.arguments, ensure_ascii=False, default=str, sort_keys=True),
+                cfg.max_argument_chars,
+            )
+        call = f"{note.tool}({arguments})" if arguments else f"{note.tool}()"
+        status = "OK" if note.ok else "ERROR"
+        summary = _clip(_one_line(note.summary), cfg.max_summary_chars)
+        suffix = f": {summary}" if summary else ""
+        lines.append(f"{number}. {call} -> {status}{suffix}")
+    return _redacted("\n".join(lines), redactor)
+
+
+def build_step_prompt(
+    observation: str,
+    *,
+    step: int,
+    config: PromptConfig | None = None,
+    history: Sequence[StepNote] = (),
+    redactor: SecretRedactor | None = None,
+) -> str:
+    """Render the per-step message: budget, recent steps and the observation.
+
+    ``step`` is 1-based and must fit inside ``config.max_steps``; the graph
+    calls this once per decision, right after a fresh observation.
+    """
+    cfg = config or PromptConfig()
+    if step < 1:
+        raise PromptConfigError("step must be 1 or greater")
+    if step > cfg.max_steps:
+        raise PromptConfigError(f"step {step} exceeds the configured maximum of {cfg.max_steps}")
+
+    remaining = cfg.max_steps - step + 1
+    lines = [
+        f"STEP {step} of {cfg.max_steps} ({remaining} step(s) left)",
+        "",
+        "RECENT STEPS:",
+        format_history(history, config=cfg, redactor=None),
+        "",
+    ]
+    if remaining <= NEAR_LIMIT_THRESHOLD:
+        lines.extend(
+            [
+                "STEP BUDGET: few steps remain. Finish with evidence now, or fail "
+                "with a clear reason if the remaining outcomes cannot be verified.",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "CURRENT OBSERVATION:",
+            observation.strip() or "(empty page)",
+            "",
+            "Choose exactly one tool call for this step.",
+        ]
+    )
+    return _redacted("\n".join(lines), redactor)

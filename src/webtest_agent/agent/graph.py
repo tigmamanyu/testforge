@@ -1,0 +1,1005 @@
+"""The LangGraph agent loop for a single test case (M5).
+
+The graph is a deterministic harness around a non-deterministic model:
+
+``observe -> decide -> guard -> act -> observe`` ... until ``finish`` or a
+limit. Every page action and assertion is executed here, not by the model. A
+``pass`` verdict is accepted only when :func:`~webtest_agent.agent.state.missing_outcomes`
+returns an empty list, so the model cannot declare success without one passing,
+numbered assertion per expected outcome.
+
+The model is injected, which keeps the graph testable without an API key: a
+test passes a scripted object with ``bind_tools`` and ``invoke`` that returns
+``langchain_core`` messages. :func:`run_test_case` is the public entry point used
+by the harness.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Final, Protocol
+
+from langchain_core.messages import HumanMessage, SystemMessage
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+
+from webtest_agent.agent.llm import build_chat_model
+from webtest_agent.agent.prompts import (
+    ASSERTION_TOOL_NAMES as PROMPT_ASSERTION_TOOL_NAMES,
+)
+from webtest_agent.agent.prompts import (
+    BROWSER_TOOL_NAMES,
+    FINISH_TOOL_DESCRIPTION,
+    FINISH_TOOL_NAME,
+    PromptConfig,
+    StepNote,
+    build_case_prompt,
+    build_step_prompt,
+    build_system_prompt,
+)
+from webtest_agent.agent.state import (
+    AgentResult,
+    AgentState,
+    Evidence,
+    ToolCall,
+    missing_outcomes,
+)
+from webtest_agent.browser.assertions import AssertionResult, Assertions
+from webtest_agent.browser.observe import PageObserver
+from webtest_agent.browser.session import BrowserSession, BrowserSessionError, short_error
+from webtest_agent.browser.tools import BrowserTools, ToolResult
+from webtest_agent.config import ConfigError, Settings
+from webtest_agent.models import StepResult, TestCase, TestStatus
+from webtest_agent.safety.guardrails import (
+    Guardrails,
+    GuardrailViolation,
+    StepLimitExceededError,
+    TimeLimitExceededError,
+)
+from webtest_agent.safety.redact import SecretRedactor
+
+StepListener = Callable[[StepResult], None]
+
+# Tools the graph can dispatch. The schema list below is what the model sees.
+# Screenshots are the harness's job (M6), so the model cannot ask the graph to
+# write an arbitrary path from a tool call.
+ACTION_TOOL_NAMES: Final[frozenset[str]] = frozenset(
+    name for name in BROWSER_TOOL_NAMES if name != "screenshot"
+)
+ASSERTION_TOOL_NAMES: Final[frozenset[str]] = frozenset(PROMPT_ASSERTION_TOOL_NAMES)
+KNOWN_TOOL_NAMES: Final[frozenset[str]] = (
+    ACTION_TOOL_NAMES | ASSERTION_TOOL_NAMES | {FINISH_TOOL_NAME}
+)
+
+_WAIT_STATES: Final[frozenset[str]] = frozenset({"attached", "detached", "hidden", "visible"})
+_MATCH_MODES: Final[frozenset[str]] = frozenset({"contains", "equals", "regex"})
+_OUTCOME_DESCRIPTION: Final = (
+    "1-based number of the expected outcome this assertion proves. A pass needs "
+    "at least one passing assertion tagged with each expected outcome number."
+)
+
+
+class AgentConfigError(ConfigError):
+    """Raised when the graph cannot be wired from the supplied dependencies."""
+
+
+class ToolArgumentError(ValueError):
+    """Raised when the model supplies invalid arguments for a known tool."""
+
+
+class ToolCallingModel(Protocol):
+    """The small slice of a LangChain chat model the graph needs."""
+
+    def bind_tools(
+        self, tools: Sequence[Mapping[str, Any]], **kwargs: Any
+    ) -> ToolCallingModel: ...
+
+    def invoke(self, input: Any, **kwargs: Any) -> Any: ...
+
+
+def tool_schemas() -> list[dict[str, Any]]:
+    """Return the JSON schemas bound to the model for function calling."""
+    outcome = {
+        "type": "integer",
+        "minimum": 1,
+        "description": _OUTCOME_DESCRIPTION,
+    }
+    timeout = {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Optional poll budget in milliseconds for asynchronous content.",
+    }
+    match_mode = {
+        "type": "string",
+        "enum": ["contains", "equals", "regex"],
+        "description": "How to compare text or the URL. Defaults to 'contains'.",
+    }
+    return [
+        {
+            "name": "navigate",
+            "description": (
+                "Open an absolute URL on an allowed host, or a path relative to "
+                "the base URL."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        },
+        {
+            "name": "click",
+            "description": "Click the first element matching a selector from the page snapshot.",
+            "parameters": {
+                "type": "object",
+                "properties": {"selector": {"type": "string"}},
+                "required": ["selector"],
+            },
+        },
+        {
+            "name": "fill",
+            "description": (
+                "Replace the value of an input or textarea. Pass "
+                "{{TEST_USERNAME}} or {{TEST_PASSWORD}} for credentials; the tool "
+                "substitutes the real value."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "selector": {"type": "string"},
+                    "value": {"type": "string"},
+                },
+                "required": ["selector", "value"],
+            },
+        },
+        {
+            "name": "select",
+            "description": "Select an option value in a <select> element.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "selector": {"type": "string"},
+                    "value": {"type": "string"},
+                },
+                "required": ["selector", "value"],
+            },
+        },
+        {
+            "name": "press_key",
+            "description": "Press a keyboard key, on an element when a selector is given.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string"},
+                    "selector": {"type": "string"},
+                },
+                "required": ["key"],
+            },
+        },
+        {
+            "name": "wait_for",
+            "description": "Wait until a selector reaches a Playwright state.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "selector": {"type": "string"},
+                    "state": {
+                        "type": "string",
+                        "enum": sorted(_WAIT_STATES),
+                    },
+                    "timeout_ms": timeout,
+                },
+                "required": ["selector"],
+            },
+        },
+        {
+            "name": "assert_url",
+            "description": "Assert the current URL contains, equals or matches a pattern.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "expected": {"type": "string"},
+                    "mode": match_mode,
+                    "timeout_ms": timeout,
+                    "outcome": outcome,
+                },
+                "required": ["expected", "outcome"],
+            },
+        },
+        {
+            "name": "assert_visible",
+            "description": "Assert that at least one element matching the selector is visible.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "selector": {"type": "string"},
+                    "timeout_ms": timeout,
+                    "outcome": outcome,
+                },
+                "required": ["selector", "outcome"],
+            },
+        },
+        {
+            "name": "assert_not_visible",
+            "description": "Assert that no element matching the selector is visible.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "selector": {"type": "string"},
+                    "timeout_ms": timeout,
+                    "outcome": outcome,
+                },
+                "required": ["selector", "outcome"],
+            },
+        },
+        {
+            "name": "assert_text",
+            "description": "Assert the rendered text of the first matching element.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "selector": {"type": "string"},
+                    "expected": {"type": "string"},
+                    "mode": match_mode,
+                    "timeout_ms": timeout,
+                    "outcome": outcome,
+                },
+                "required": ["selector", "expected", "outcome"],
+            },
+        },
+        {
+            "name": "assert_count",
+            "description": "Assert that exactly N elements match the selector.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "selector": {"type": "string"},
+                    "expected": {"type": "integer", "minimum": 0},
+                    "timeout_ms": timeout,
+                    "outcome": outcome,
+                },
+                "required": ["selector", "expected", "outcome"],
+            },
+        },
+        {
+            "name": FINISH_TOOL_NAME,
+            "description": FINISH_TOOL_DESCRIPTION,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "verdict": {"type": "string", "enum": ["pass", "fail"]},
+                    "reason": {"type": "string"},
+                },
+                "required": ["verdict", "reason"],
+            },
+        },
+    ]
+
+
+def parse_tool_call(response: Any) -> ToolCall | str:
+    """Extract exactly one tool call from a model response.
+
+    Returns a :class:`ToolCall` on success, or a short instruction for the
+    model explaining the protocol error. The caller feeds that instruction back
+    as a failed history entry instead of crashing the run.
+    """
+    if isinstance(response, str):
+        return _plain_text_protocol_error(response)
+
+    calls = getattr(response, "tool_calls", None)
+    if not calls:
+        content = getattr(response, "content", "")
+        return _plain_text_protocol_error(content)
+
+    if not isinstance(calls, Sequence) or isinstance(calls, (str, bytes, bytearray)):
+        return "reply with exactly one tool call, using the provided tools."
+    if len(calls) != 1:
+        return f"expected exactly one tool call, got {len(calls)}; choose one tool now."
+
+    raw = calls[0]
+    if not isinstance(raw, Mapping):
+        return "the tool call must be an object with a name and arguments."
+    name = raw.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return "the tool call is missing a tool name."
+    arguments = raw.get("args", {})
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, Mapping):
+        return f"arguments for {name!r} must be an object."
+    call_id = raw.get("id")
+    return ToolCall(
+        name=name.strip(),
+        arguments=dict(arguments),
+        call_id=call_id if isinstance(call_id, str) else None,
+    )
+
+
+def _plain_text_protocol_error(content: Any) -> str:
+    text = " ".join(str(content).split())[:200]
+    suffix = f" (received: {text!r})" if text else ""
+    return f"reply with exactly one tool call, not plain text{suffix}."
+
+
+@dataclass(slots=True)
+class _Runtime:
+    """Everything a node needs, resolved once per test case."""
+
+    session: BrowserSession
+    tools: BrowserTools
+    assertions: Assertions
+    observer: PageObserver
+    guardrails: Guardrails
+    redactor: SecretRedactor
+    model: ToolCallingModel
+    config: PromptConfig
+    expected: list[str]
+    case_prompt: str
+    on_step: StepListener | None
+    bound_model: Any = field(init=False)
+
+    def __post_init__(self) -> None:
+        # Force a function call so the model cannot stop the loop with a plain
+        # text reply; the prompt still chooses which tool to call.
+        self.bound_model = self.model.bind_tools(tool_schemas(), tool_choice="any")
+
+
+@dataclass(slots=True)
+class _ToolOutcome:
+    """The graph-internal result of executing one tool call."""
+
+    ok: bool
+    summary: str
+    url: str | None = None
+    error: str | None = None
+    duration_ms: int = 0
+    evidence: Evidence | None = None
+
+
+def build_agent_graph(runtime: _Runtime) -> CompiledStateGraph:
+    """Compile the observe/decide/guard/act loop for one bound runtime."""
+
+    def finish_error(reason: str) -> dict[str, Any]:
+        safe = runtime.redactor.redact(reason)
+        return {
+            "done": True,
+            "status": TestStatus.ERROR,
+            "reason": safe,
+            "error": safe,
+            "pending": None,
+        }
+
+    def emit(step: StepResult) -> None:
+        if runtime.on_step is None:
+            return
+        try:
+            runtime.on_step(step)
+        except Exception:  # a console listener must not break a test
+            pass
+
+    def safe_arguments(arguments: Mapping[str, Any]) -> dict[str, Any]:
+        return runtime.redactor.redact_data(dict(arguments))
+
+    def observe(state: AgentState) -> dict[str, Any]:
+        if state.get("done"):
+            return {}
+        try:
+            observation = runtime.observer.observe()
+        except Exception as error:  # a crashed page is an error, not a failed app
+            return finish_error(f"could not observe the page: {short_error(error)}")
+        return {"observation_text": observation.to_text()}
+
+    def decide(state: AgentState) -> dict[str, Any]:
+        turn = state.get("turn", 0) + 1
+        if turn > runtime.config.max_steps:
+            return finish_error(
+                f"step limit reached: {runtime.config.max_steps} step(s) used before a verdict"
+            )
+
+        step_prompt = build_step_prompt(
+            state.get("observation_text", ""),
+            step=turn,
+            config=runtime.config,
+            history=state.get("history", []),
+            redactor=runtime.redactor,
+        )
+        messages = [
+            SystemMessage(content=build_system_prompt(redactor=runtime.redactor)),
+            HumanMessage(content=f"{runtime.case_prompt}\n\n{step_prompt}"),
+        ]
+        try:
+            response = runtime.bound_model.invoke(messages)
+        except Exception as error:  # provider outage is an infrastructure error
+            return {
+                **finish_error(f"the model call failed: {short_error(error)}"),
+                "turn": turn,
+            }
+
+        parsed = parse_tool_call(response)
+        if isinstance(parsed, str):
+            note = StepNote(tool="model", ok=False, summary=parsed)
+            return {"turn": turn, "pending": None, "history": [note]}
+        return {"turn": turn, "pending": parsed}
+
+    def guard(state: AgentState) -> dict[str, Any]:
+        call = state.get("pending")
+        if call is None:
+            return {"pending": None}
+
+        if call.name == FINISH_TOOL_NAME:
+            return handle_finish(state, call)
+
+        if call.name not in KNOWN_TOOL_NAMES:
+            note = StepNote(
+                tool=call.name,
+                arguments=safe_arguments(call.arguments),
+                ok=False,
+                summary=(
+                    f"unknown tool {call.name!r}; use one of "
+                    f"{', '.join(sorted(KNOWN_TOOL_NAMES))}"
+                ),
+            )
+            return {"pending": None, "history": [note]}
+
+        arguments = dict(call.arguments)
+        if call.name == "navigate":
+            url = arguments.get("url")
+            if not isinstance(url, str) or not url.strip():
+                return reject_call(
+                    state, call, "'navigate' needs a non-empty string 'url'."
+                )
+            try:
+                arguments["url"] = runtime.session.resolve_url(url)
+            except BrowserSessionError as error:
+                return reject_call(state, call, short_error(error))
+            call = ToolCall(name=call.name, arguments=arguments, call_id=call.call_id)
+
+        try:
+            runtime.guardrails.check_tool_call(call.name, arguments)
+        except (StepLimitExceededError, TimeLimitExceededError) as error:
+            return finish_error(str(error))
+        except GuardrailViolation as error:
+            return reject_call(state, call, str(error))
+
+        return {"pending": call}
+
+    def reject_call(state: AgentState, call: ToolCall, summary: str) -> dict[str, Any]:
+        safe_summary = runtime.redactor.redact(summary)
+        arguments = safe_arguments(call.arguments)
+        step = StepResult(
+            index=len(state.get("steps", [])),
+            tool=call.name,
+            arguments=arguments,
+            ok=False,
+            error=safe_summary,
+            rationale=safe_summary,
+        )
+        note = StepNote(
+            tool=call.name,
+            arguments=arguments,
+            ok=False,
+            summary=safe_summary,
+        )
+        emit(step)
+        return {"pending": None, "steps": [step], "history": [note]}
+
+    def handle_finish(state: AgentState, call: ToolCall) -> dict[str, Any]:
+        arguments = dict(call.arguments)
+        raw_verdict = arguments.get("verdict")
+        verdict = raw_verdict.strip().lower() if isinstance(raw_verdict, str) else ""
+        raw_reason = arguments.get("reason")
+        reason = raw_reason.strip() if isinstance(raw_reason, str) else ""
+
+        if verdict not in {"pass", "fail"}:
+            return reject_finish(
+                state, call, "finish needs 'verdict' set to 'pass' or 'fail'."
+            )
+        if not reason:
+            return reject_finish(
+                state, call, "finish needs a non-empty 'reason' citing the evidence."
+            )
+        if verdict == "pass":
+            missing = missing_outcomes(len(runtime.expected), state.get("evidence", []))
+            if missing:
+                listed = ", ".join(str(index) for index in missing)
+                return reject_finish(
+                    state,
+                    call,
+                    (
+                        f"pass rejected: no passing assertion for expected outcome(s) "
+                        f"{listed}. Call an assert_* tool with outcome=<number> for "
+                        "each one, then finish again."
+                    ),
+                )
+
+        try:
+            runtime.guardrails.check_time()
+        except TimeLimitExceededError as error:
+            return finish_error(str(error))
+
+        status = TestStatus.PASS if verdict == "pass" else TestStatus.FAIL
+        safe_reason = runtime.redactor.redact(reason)
+        step = StepResult(
+            index=len(state.get("steps", [])),
+            tool=FINISH_TOOL_NAME,
+            arguments=safe_arguments(arguments),
+            ok=True,
+            rationale=safe_reason,
+        )
+        note = StepNote(
+            tool=FINISH_TOOL_NAME,
+            arguments=safe_arguments(arguments),
+            ok=True,
+            summary=safe_reason,
+        )
+        emit(step)
+        return {
+            "pending": None,
+            "done": True,
+            "status": status,
+            "reason": safe_reason,
+            "steps": [step],
+            "history": [note],
+        }
+
+    def reject_finish(
+        state: AgentState, call: ToolCall, summary: str
+    ) -> dict[str, Any]:
+        safe_summary = runtime.redactor.redact(summary)
+        step = StepResult(
+            index=len(state.get("steps", [])),
+            tool=FINISH_TOOL_NAME,
+            arguments=safe_arguments(call.arguments),
+            ok=False,
+            error=safe_summary,
+            rationale=safe_summary,
+        )
+        note = StepNote(
+            tool=FINISH_TOOL_NAME,
+            arguments=safe_arguments(call.arguments),
+            ok=False,
+            summary=safe_summary,
+        )
+        emit(step)
+        return {
+            "pending": None,
+            "finish_rejections": state.get("finish_rejections", 0) + 1,
+            "steps": [step],
+            "history": [note],
+        }
+
+    def act(state: AgentState) -> dict[str, Any]:
+        call = state.get("pending")
+        if call is None:
+            return {}
+        try:
+            outcome = _dispatch(call, runtime)
+        except ToolArgumentError as error:
+            message = runtime.redactor.redact(f"invalid arguments: {error}")
+            outcome = _ToolOutcome(
+                ok=False,
+                summary=message,
+                error=message,
+                url=runtime.session.current_url,
+            )
+        except Exception as error:  # one broken tool must not kill the run
+            message = runtime.redactor.redact(f"tool crashed: {short_error(error)}")
+            outcome = _ToolOutcome(
+                ok=False,
+                summary=message,
+                error=message,
+                url=runtime.session.current_url,
+            )
+
+        arguments = safe_arguments(call.arguments)
+        step = StepResult(
+            index=len(state.get("steps", [])),
+            tool=call.name,
+            arguments=arguments,
+            ok=outcome.ok,
+            error=outcome.error,
+            url=outcome.url,
+            duration_ms=outcome.duration_ms,
+            rationale=outcome.summary,
+        )
+        note = StepNote(
+            tool=call.name,
+            arguments=arguments,
+            ok=outcome.ok,
+            summary=outcome.summary,
+        )
+        update: dict[str, Any] = {
+            "pending": None,
+            "steps": [step],
+            "history": [note],
+        }
+        if outcome.evidence is not None:
+            update["evidence"] = [outcome.evidence]
+        emit(step)
+        return update
+
+    def after_observe(state: AgentState) -> str:
+        return END if state.get("done") else "decide"
+
+    def after_decide(state: AgentState) -> str:
+        if state.get("done"):
+            return END
+        return "guard" if state.get("pending") is not None else "decide"
+
+    def after_guard(state: AgentState) -> str:
+        if state.get("done"):
+            return END
+        return "act" if state.get("pending") is not None else "decide"
+
+    graph = StateGraph(AgentState)
+    graph.add_node("observe", observe)
+    graph.add_node("decide", decide)
+    graph.add_node("guard", guard)
+    graph.add_node("act", act)
+
+    graph.add_edge(START, "observe")
+    graph.add_conditional_edges(
+        "observe", after_observe, {"decide": "decide", END: END}
+    )
+    graph.add_conditional_edges(
+        "decide", after_decide, {"guard": "guard", "decide": "decide", END: END}
+    )
+    graph.add_conditional_edges(
+        "guard", after_guard, {"act": "act", "decide": "decide", END: END}
+    )
+    graph.add_edge("act", "observe")
+    return graph.compile()
+
+
+def run_test_case(
+    case: TestCase,
+    *,
+    session: BrowserSession,
+    model: ToolCallingModel | None = None,
+    settings: Settings | None = None,
+    tools: BrowserTools | None = None,
+    assertions: Assertions | None = None,
+    observer: PageObserver | None = None,
+    guardrails: Guardrails | None = None,
+    prompt_config: PromptConfig | None = None,
+    redactor: SecretRedactor | None = None,
+    on_step: StepListener | None = None,
+) -> AgentResult:
+    """Run one approved test case through the agent graph.
+
+    ``session`` must already be started. When ``guardrails`` is omitted it is
+    built from ``settings`` so safety is fail-closed; when ``tools`` or
+    ``assertions`` are omitted they are wired with the same guardrails and
+    redactor. The model defaults to :func:`build_chat_model`.
+    """
+    started = time.perf_counter()
+
+    if guardrails is None:
+        if settings is None:
+            raise AgentConfigError(
+                "run_test_case needs guardrails or settings so navigation and "
+                "destructive actions are fail-closed."
+            )
+        guardrails = Guardrails.from_settings(settings, redactor=redactor)
+
+    runtime_redactor = redactor or guardrails.redactor
+    if model is None:
+        if settings is None:
+            raise AgentConfigError(
+                "run_test_case needs a model or settings with GEMINI_MODEL and "
+                "GOOGLE_API_KEY."
+            )
+        model = build_chat_model(settings)
+
+    base_url = session.config.base_url or (settings.base_url if settings else None)
+    allowed_hosts = tuple(entry.display() for entry in guardrails.hosts.entries)
+    config = prompt_config or PromptConfig(max_steps=guardrails.max_steps)
+
+    runtime = _Runtime(
+        session=session,
+        tools=tools
+        or BrowserTools(session, guardrails=guardrails, redactor=runtime_redactor),
+        assertions=assertions or Assertions(session, redactor=runtime_redactor),
+        observer=observer
+        or PageObserver(session, max_chars=6000, redactor=runtime_redactor),
+        guardrails=guardrails,
+        redactor=runtime_redactor,
+        model=model,
+        config=config,
+        expected=list(case.expected),
+        case_prompt=build_case_prompt(
+            case,
+            base_url=base_url,
+            allowed_hosts=allowed_hosts,
+            redactor=runtime_redactor,
+        ),
+        on_step=on_step,
+    )
+    graph = build_agent_graph(runtime)
+    guardrails.start()
+
+    initial: AgentState = {
+        "case_id": case.id,
+        "expected": list(case.expected),
+        "case_prompt": runtime.case_prompt,
+        "turn": 0,
+        "observation_text": "",
+        "pending": None,
+        "history": [],
+        "evidence": [],
+        "steps": [],
+        "finish_rejections": 0,
+        "done": False,
+        "status": None,
+        "reason": None,
+        "error": None,
+    }
+
+    try:
+        final = graph.invoke(
+            initial,
+            config={"recursion_limit": max(50, config.max_steps * 5 + 20)},
+        )
+    except Exception as error:  # graph/recursion failures are infrastructure errors
+        reason = runtime_redactor.redact(
+            f"agent graph failed: {short_error(error)}"
+        )
+        return AgentResult(
+            case_id=case.id,
+            status=TestStatus.ERROR,
+            reason=reason,
+            duration_ms=round((time.perf_counter() - started) * 1000),
+        )
+
+    status = final.get("status")
+    reason = final.get("reason")
+    if status is None:
+        status = TestStatus.ERROR
+        reason = reason or "the agent stopped without a verdict"
+    return AgentResult(
+        case_id=case.id,
+        status=status,
+        reason=runtime_redactor.redact(str(reason or "")),
+        steps=tuple(final.get("steps", [])),
+        evidence=tuple(final.get("evidence", [])),
+        duration_ms=round((time.perf_counter() - started) * 1000),
+    )
+
+
+def _dispatch(call: ToolCall, runtime: _Runtime) -> _ToolOutcome:
+    """Validate arguments and execute one tool call."""
+    if call.name in ASSERTION_TOOL_NAMES:
+        return _dispatch_assertion(call, runtime)
+    if call.name in ACTION_TOOL_NAMES:
+        return _dispatch_action(call, runtime)
+    raise ToolArgumentError(f"unknown tool {call.name!r}")
+
+
+def _dispatch_action(call: ToolCall, runtime: _Runtime) -> _ToolOutcome:
+    arguments = dict(call.arguments)
+    name = call.name
+
+    if name == "navigate":
+        result = runtime.tools.navigate(_require_str(arguments, "url"))
+    elif name == "click":
+        result = runtime.tools.click(_require_str(arguments, "selector"))
+    elif name == "fill":
+        result = runtime.tools.fill(
+            _require_str(arguments, "selector"),
+            _require_str(arguments, "value", allow_empty=True, strip=False),
+        )
+    elif name == "select":
+        result = runtime.tools.select(
+            _require_str(arguments, "selector"),
+            _require_str(arguments, "value", allow_empty=True, strip=False),
+        )
+    elif name == "press_key":
+        result = runtime.tools.press_key(
+            _require_str(arguments, "key"),
+            _optional_str(arguments, "selector"),
+        )
+    elif name == "wait_for":
+        wait_state = _optional_str(arguments, "state") or "visible"
+        if wait_state not in _WAIT_STATES:
+            raise ToolArgumentError(
+                f"'state' must be one of {sorted(_WAIT_STATES)}, got {wait_state!r}"
+            )
+        result = runtime.tools.wait_for(
+            _require_str(arguments, "selector"),
+            state=wait_state,  # type: ignore[arg-type]
+            timeout_ms=_optional_int(arguments, "timeout_ms", minimum=0),
+        )
+    else:  # pragma: no cover - guarded by KNOWN_TOOL_NAMES
+        raise ToolArgumentError(f"unsupported action tool {name!r}")
+
+    return _from_tool_result(name, result)
+
+
+def _dispatch_assertion(call: ToolCall, runtime: _Runtime) -> _ToolOutcome:
+    arguments = dict(call.arguments)
+    name = call.name
+    outcome = _outcome(arguments, len(runtime.expected))
+    timeout_ms = _optional_int(arguments, "timeout_ms", minimum=0)
+
+    if name == "assert_url":
+        result = runtime.assertions.assert_url(
+            _require_str(arguments, "expected", strip=False),
+            mode=_match_mode(arguments),
+            timeout_ms=timeout_ms,
+        )
+    elif name == "assert_visible":
+        result = runtime.assertions.assert_visible(
+            _require_str(arguments, "selector"), timeout_ms=timeout_ms
+        )
+    elif name == "assert_not_visible":
+        result = runtime.assertions.assert_not_visible(
+            _require_str(arguments, "selector"), timeout_ms=timeout_ms
+        )
+    elif name == "assert_text":
+        result = runtime.assertions.assert_text(
+            _require_str(arguments, "selector"),
+            _require_str(arguments, "expected", strip=False),
+            mode=_match_mode(arguments),
+            timeout_ms=timeout_ms,
+        )
+    elif name == "assert_count":
+        result = runtime.assertions.assert_count(
+            _require_str(arguments, "selector"),
+            _require_int(arguments, "expected", minimum=0),
+            timeout_ms=timeout_ms,
+        )
+    else:  # pragma: no cover - guarded by ASSERTION_TOOL_NAMES
+        raise ToolArgumentError(f"unsupported assertion tool {name!r}")
+
+    return _from_assertion_result(name, result, outcome)
+
+
+def _from_tool_result(name: str, result: ToolResult) -> _ToolOutcome:
+    if not result.ok:
+        summary = result.error or "action failed"
+        return _ToolOutcome(
+            ok=False,
+            summary=summary,
+            url=result.url,
+            error=result.error or summary,
+            duration_ms=result.duration_ms,
+        )
+    return _ToolOutcome(
+        ok=True,
+        summary=_action_summary(name, result),
+        url=result.url,
+        duration_ms=result.duration_ms,
+    )
+
+
+def _action_summary(name: str, result: ToolResult) -> str:
+    if name == "navigate":
+        title = result.data.get("title")
+        if title:
+            return f"loaded {title!r} at {result.url}"
+        return f"loaded {result.url}"
+    if name == "click":
+        return f"clicked; now at {result.url}"
+    if name == "fill":
+        return "value entered"
+    if name == "select":
+        selected = result.data.get("selected")
+        return f"selected {selected}" if selected else "option selected"
+    if name == "press_key":
+        return f"key pressed; now at {result.url}"
+    if name == "wait_for":
+        return f"element reached the requested state at {result.url}"
+    return "ok"
+
+
+def _from_assertion_result(
+    name: str, result: AssertionResult, outcome: int
+) -> _ToolOutcome:
+    if result.error is not None:
+        return _ToolOutcome(
+            ok=False,
+            summary=f"{name} error: {result.error}",
+            url=result.url,
+            error=result.error,
+            duration_ms=result.duration_ms,
+        )
+    evidence = Evidence(
+        assertion=result.assertion,
+        passed=result.passed,
+        outcome=outcome,
+        evidence=result.evidence,
+        url=result.url,
+    )
+    return _ToolOutcome(
+        ok=result.passed,
+        summary=result.evidence,
+        url=result.url,
+        duration_ms=result.duration_ms,
+        evidence=evidence,
+    )
+
+
+def _require_str(
+    arguments: Mapping[str, Any],
+    key: str,
+    *,
+    allow_empty: bool = False,
+    strip: bool = True,
+) -> str:
+    value = arguments.get(key)
+    if not isinstance(value, str):
+        raise ToolArgumentError(f"'{key}' must be a string.")
+    if not allow_empty and not value.strip():
+        raise ToolArgumentError(f"'{key}' must not be empty.")
+    return value.strip() if strip else value
+
+
+def _optional_str(arguments: Mapping[str, Any], key: str) -> str | None:
+    value = arguments.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ToolArgumentError(f"'{key}' must be a string when provided.")
+    return value
+
+
+def _optional_int(
+    arguments: Mapping[str, Any], key: str, *, minimum: int | None = None
+) -> int | None:
+    value = arguments.get(key)
+    if value is None:
+        return None
+    number = _as_int(value, key)
+    if minimum is not None and number < minimum:
+        raise ToolArgumentError(f"'{key}' must be at least {minimum}.")
+    return number
+
+
+def _require_int(arguments: Mapping[str, Any], key: str, *, minimum: int) -> int:
+    value = arguments.get(key)
+    if value is None:
+        raise ToolArgumentError(f"'{key}' is required.")
+    number = _as_int(value, key)
+    if number < minimum:
+        raise ToolArgumentError(f"'{key}' must be at least {minimum}.")
+    return number
+
+
+def _as_int(value: Any, key: str) -> int:
+    if isinstance(value, bool):
+        raise ToolArgumentError(f"'{key}' must be an integer.")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        candidate = value.strip()
+        if candidate.lstrip("-").isdigit():
+            return int(candidate)
+    raise ToolArgumentError(f"'{key}' must be an integer.")
+
+
+def _outcome(arguments: Mapping[str, Any], expected_count: int) -> int:
+    value = arguments.get("outcome")
+    if value is None:
+        raise ToolArgumentError(
+            "'outcome' is required: the 1-based number of the expected outcome "
+            "this assertion proves."
+        )
+    outcome = _as_int(value, "outcome")
+    if not 1 <= outcome <= expected_count:
+        raise ToolArgumentError(
+            f"'outcome' must be between 1 and {expected_count}, got {outcome}."
+        )
+    return outcome
+
+
+def _match_mode(arguments: Mapping[str, Any]) -> str:
+    value = _optional_str(arguments, "mode") or "contains"
+    if value not in _MATCH_MODES:
+        raise ToolArgumentError(
+            f"'mode' must be one of {sorted(_MATCH_MODES)}, got {value!r}."
+        )
+    return value

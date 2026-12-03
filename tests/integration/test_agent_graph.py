@@ -1,0 +1,257 @@
+"""Integration tests for the LangGraph agent loop (M5).
+
+The model is scripted, so these tests exercise the graph and the real browser
+tools without a Gemini key or network access. They prove the wiring the
+milestone asks for: observe -> decide -> guard -> act, evidence-gated finish,
+and a clean stop on a limit or provider failure.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+from urllib.parse import urlsplit
+
+import pytest
+from langchain_core.messages import AIMessage
+
+from webtest_agent.agent.graph import run_test_case
+from webtest_agent.agent.prompts import PromptConfig
+from webtest_agent.agent.state import AgentResult
+from webtest_agent.browser.session import BrowserSession
+from webtest_agent.models import StepResult
+from webtest_agent.models import TestCase as CaseModel
+from webtest_agent.models import TestStatus as Status
+from webtest_agent.safety.guardrails import Guardrails
+from webtest_agent.safety.redact import (
+    PLACEHOLDER_PASSWORD,
+    PLACEHOLDER_USERNAME,
+    SecretRedactor,
+)
+
+pytestmark = pytest.mark.integration
+
+LOGIN_CASE = CaseModel.model_validate(
+    {
+        "id": "login-1",
+        "title": "Valid user can log in",
+        "goal": "Log in with the test account and reach the dashboard.",
+        "preconditions": ["The app is running."],
+        "expected": [
+            "The URL contains dashboard.html.",
+            "The dashboard greets the signed-in user.",
+        ],
+        "data": {
+            "username": PLACEHOLDER_USERNAME,
+            "password": PLACEHOLDER_PASSWORD,
+        },
+    }
+)
+
+REDACTOR = SecretRedactor(
+    {
+        PLACEHOLDER_USERNAME: "alice",
+        PLACEHOLDER_PASSWORD: "hunter2",
+    }
+)
+
+
+class ScriptedModel:
+    """A tiny stand-in for ``ChatGoogleGenerativeAI`` with tool calling."""
+
+    def __init__(self, responses: Sequence[AIMessage | Exception]) -> None:
+        self.responses = list(responses)
+        self.bound_tools: list[dict[str, Any]] = []
+        self.messages: list[list[Any]] = []
+        self._call_number = 0
+
+    def bind_tools(self, tools: Sequence[dict[str, Any]], **kwargs: Any) -> ScriptedModel:
+        self.bound_tools = list(tools)
+        return self
+
+    def invoke(self, input: Any, **kwargs: Any) -> AIMessage:
+        self.messages.append(list(input))
+        if not self.responses:
+            raise AssertionError("the scripted model ran out of responses")
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    def call(self, name: str, **arguments: Any) -> AIMessage:
+        self._call_number += 1
+        return AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": name,
+                    "args": arguments,
+                    "id": f"call-{self._call_number}",
+                }
+            ],
+        )
+
+
+def guardrails_for(fixture_base_url: str) -> Guardrails:
+    return Guardrails(
+        [urlsplit(fixture_base_url).netloc],
+        redactor=REDACTOR,
+    )
+
+
+def test_graph_runs_a_login_case_end_to_end(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    model = ScriptedModel([])
+    responses = [
+        model.call("navigate", url="/login.html"),
+        model.call("fill", selector="#username", value=PLACEHOLDER_USERNAME),
+        model.call("fill", selector="#password", value=PLACEHOLDER_PASSWORD),
+        model.call("click", selector="#login"),
+        model.call("assert_url", expected="dashboard.html", outcome=1),
+        model.call(
+            "assert_text",
+            selector="#welcome",
+            expected="Welcome, alice",
+            outcome=2,
+        ),
+        model.call(
+            "finish",
+            verdict="pass",
+            reason="The dashboard URL and the greeting both match the expected outcome.",
+        ),
+    ]
+    model.responses = responses
+    steps: list[StepResult] = []
+
+    result = run_test_case(
+        LOGIN_CASE,
+        session=browser_session,
+        model=model,
+        guardrails=guardrails_for(fixture_base_url),
+        on_step=steps.append,
+    )
+
+    assert result.status is Status.PASS
+    assert result.reason == "The dashboard URL and the greeting both match the expected outcome."
+    assert [step.tool for step in result.steps] == [
+        "navigate",
+        "fill",
+        "fill",
+        "click",
+        "assert_url",
+        "assert_text",
+        "finish",
+    ]
+    assert all(step.ok for step in result.steps)
+    assert [step.index for step in result.steps] == list(range(len(result.steps)))
+    assert {item.outcome for item in result.evidence if item.passed} == {1, 2}
+    assert steps == list(result.steps)
+    assert model.bound_tools
+    assert any(
+        "STEP 1 of" in str(message.content)
+        for message in model.messages[0]
+    )
+    assert any(
+        "Valid user can log in" in str(message.content)
+        for message in model.messages[0]
+    )
+    assert "hunter2" not in str(result.steps)
+    assert "alice" not in str(result.evidence)
+
+
+def test_premature_pass_is_rejected_until_every_outcome_has_evidence(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("finish", verdict="pass", reason="Looks fine."),
+        model.call("navigate", url="/login.html"),
+        model.call("assert_url", expected="login.html", outcome=1),
+        model.call("finish", verdict="pass", reason="The login page is visible."),
+        model.call("assert_visible", selector="h1", outcome=2),
+        model.call(
+            "finish",
+            verdict="pass",
+            reason="The login page loaded and its heading is visible.",
+        ),
+    ]
+
+    result = run_test_case(
+        LOGIN_CASE,
+        session=browser_session,
+        model=model,
+        guardrails=guardrails_for(fixture_base_url),
+    )
+
+    assert result.status is Status.PASS
+    rejected = [step for step in result.steps if step.tool == "finish" and not step.ok]
+    assert len(rejected) == 2
+    assert all("pass rejected" in (step.error or "") for step in rejected)
+    assert {item.outcome for item in result.evidence if item.passed} == {1, 2}
+
+
+def test_off_host_navigation_is_guarded_and_can_end_in_a_fail(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("navigate", url="http://evil.test/login"),
+        model.call(
+            "finish",
+            verdict="fail",
+            reason="The navigation was blocked by the host allowlist.",
+        ),
+    ]
+
+    result = run_test_case(
+        LOGIN_CASE,
+        session=browser_session,
+        model=model,
+        guardrails=guardrails_for(fixture_base_url),
+    )
+
+    assert result.status is Status.FAIL
+    assert result.steps[0].tool == "navigate"
+    assert result.steps[0].ok is False
+    assert "blocked" in (result.steps[0].error or "").lower()
+    assert browser_session.current_url in (None, "about:blank")
+
+
+def test_provider_failure_is_reported_as_an_error(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    model = ScriptedModel([RuntimeError("provider is down")])
+
+    result = run_test_case(
+        LOGIN_CASE,
+        session=browser_session,
+        model=model,
+        guardrails=guardrails_for(fixture_base_url),
+    )
+
+    assert result.status is Status.ERROR
+    assert "model call failed" in result.reason
+    assert result.steps == ()
+
+
+def test_step_limit_stops_a_model_that_never_finishes(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("assert_url", expected="about:blank", outcome=1),
+        model.call("assert_url", expected="about:blank", outcome=1),
+    ]
+
+    result = run_test_case(
+        LOGIN_CASE,
+        session=browser_session,
+        model=model,
+        guardrails=guardrails_for(fixture_base_url),
+        prompt_config=PromptConfig(max_steps=2),
+    )
+
+    assert isinstance(result, AgentResult)
+    assert result.status is Status.ERROR
+    assert "step limit reached" in result.reason
