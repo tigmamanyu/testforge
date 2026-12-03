@@ -30,6 +30,8 @@ from webtest_agent.browser.session import BrowserSession
 if TYPE_CHECKING:
     from playwright.sync_api import ConsoleMessage, Page, Request, Response
 
+    from webtest_agent.safety.redact import SecretRedactor
+
 DEFAULT_MAX_CHARS = 6000
 DEFAULT_MAX_ENTRIES = 10
 DEFAULT_ENTRY_CHARS = 300
@@ -160,6 +162,7 @@ class PageObserver:
         alert_selector: str = DEFAULT_ALERT_SELECTOR,
         max_entries: int = DEFAULT_MAX_ENTRIES,
         entry_chars: int = DEFAULT_ENTRY_CHARS,
+        redactor: SecretRedactor | None = None,
     ) -> None:
         if max_chars < 1:
             raise ValueError("max_chars must be greater than zero")
@@ -173,22 +176,26 @@ class PageObserver:
         self.alert_selector = alert_selector
         self.max_entries = max_entries
         self.entry_chars = entry_chars
+        self.redactor = redactor
         self._console_errors: deque[str] = deque(maxlen=max_entries)
         self._network_errors: deque[str] = deque(maxlen=max_entries)
         self._attach(session.page)
 
     def observe(self) -> Observation:
-        """Capture the current page as a budgeted :class:`Observation`."""
+        """Capture the current page as a budgeted, secret-free :class:`Observation`."""
         page = self.session.page
         return Observation(
-            url=self.session.current_url or "",
-            title=self._safe_title(page),
-            aria=self._aria_snapshot(page),
-            alerts=self._visible_alerts(page),
-            console_errors=list(self._console_errors),
-            network_errors=list(self._network_errors),
+            url=self._redact(self.session.current_url or ""),
+            title=self._redact(self._safe_title(page)),
+            aria=self._redact(self._aria_snapshot(page)),
+            alerts=[self._redact(item) for item in self._visible_alerts(page)],
+            console_errors=[self._redact(item) for item in self._console_errors],
+            network_errors=[self._redact(item) for item in self._network_errors],
             max_chars=self.max_chars,
         )
+
+    def _redact(self, text: str) -> str:
+        return self.redactor.redact(text) if self.redactor is not None else text
 
     def clear_errors(self) -> None:
         """Forget buffered console and network errors."""

@@ -27,6 +27,8 @@ from webtest_agent.browser.session import BrowserSession, short_error
 if TYPE_CHECKING:
     from playwright.sync_api import Locator
 
+    from webtest_agent.safety.redact import SecretRedactor
+
 MatchMode = Literal["contains", "equals", "regex"]
 
 _EVIDENCE_CHARS = 300
@@ -58,11 +60,18 @@ class AssertionResult:
 class Assertions:
     """Assertion tools bound to one :class:`BrowserSession` and its page."""
 
-    def __init__(self, session: BrowserSession, *, default_timeout_ms: int = 0) -> None:
+    def __init__(
+        self,
+        session: BrowserSession,
+        *,
+        default_timeout_ms: int = 0,
+        redactor: SecretRedactor | None = None,
+    ) -> None:
         if default_timeout_ms < 0:
             raise ValueError("default_timeout_ms must not be negative")
         self.session = session
         self.default_timeout_ms = default_timeout_ms
+        self.redactor = redactor
 
     def assert_url(
         self,
@@ -85,7 +94,7 @@ class Assertions:
             actual = self.session.current_url or ""
             passed = _matches(actual, expected, mode)
             verdict = "matches" if passed else "does not match"
-            return passed, _clip(f"URL {actual!r} {verdict} {mode} {expected!r}"), None
+            return passed, self._clip(f"URL {actual!r} {verdict} {mode} {expected!r}"), None
 
         passed, evidence, error = self._poll(check, timeout_ms)
         return self._result("assert_url", passed, evidence, started=started, error=error)
@@ -104,14 +113,14 @@ class Assertions:
                 locator = self.session.page.locator(selector)
                 count = locator.count()
                 if count == 0:
-                    return False, _clip(f"no element matches {selector!r}"), None
+                    return False, self._clip(f"no element matches {selector!r}"), None
                 found, text = _first_visible(locator, count)
                 if found:
-                    suffix = f": {_clip(text)}" if text else ""
-                    return True, _clip(f"{selector!r} is visible{suffix}"), None
-                return False, _clip(f"{selector!r} exists but is not visible"), None
+                    suffix = f": {self._clip(text)}" if text else ""
+                    return True, self._clip(f"{selector!r} is visible{suffix}"), None
+                return False, self._clip(f"{selector!r} exists but is not visible"), None
             except PlaywrightError as error:
-                return False, _clip(f"could not check {selector!r}"), short_error(error)
+                return False, self._clip(f"could not check {selector!r}"), short_error(error)
 
         passed, evidence, error = self._poll(check, timeout_ms)
         return self._result("assert_visible", passed, evidence, started=started, error=error)
@@ -133,14 +142,14 @@ class Assertions:
                 locator = self.session.page.locator(selector)
                 count = locator.count()
                 if count == 0:
-                    return True, _clip(f"no element matches {selector!r}"), None
+                    return True, self._clip(f"no element matches {selector!r}"), None
                 found, text = _first_visible(locator, count)
                 if not found:
-                    return True, _clip(f"{selector!r} is not visible"), None
-                suffix = f": {_clip(text)}" if text else ""
-                return False, _clip(f"{selector!r} is visible{suffix}"), None
+                    return True, self._clip(f"{selector!r} is not visible"), None
+                suffix = f": {self._clip(text)}" if text else ""
+                return False, self._clip(f"{selector!r} is visible{suffix}"), None
             except PlaywrightError as error:
-                return False, _clip(f"could not check {selector!r}"), short_error(error)
+                return False, self._clip(f"could not check {selector!r}"), short_error(error)
 
         passed, evidence, error = self._poll(check, timeout_ms)
         return self._result("assert_not_visible", passed, evidence, started=started, error=error)
@@ -168,17 +177,17 @@ class Assertions:
             try:
                 locator = self.session.page.locator(selector)
                 if locator.count() == 0:
-                    return False, _clip(f"no element matches {selector!r}"), None
+                    return False, self._clip(f"no element matches {selector!r}"), None
                 actual = " ".join(locator.first.inner_text().split())
                 passed = _matches(actual, expected, mode)
                 verdict = "matches" if passed else "does not match"
                 return (
                     passed,
-                    _clip(f"{selector!r} text {actual!r} {verdict} {mode} {expected!r}"),
+                    self._clip(f"{selector!r} text {actual!r} {verdict} {mode} {expected!r}"),
                     None,
                 )
             except PlaywrightError as error:
-                return False, _clip(f"could not read {selector!r}"), short_error(error)
+                return False, self._clip(f"could not read {selector!r}"), short_error(error)
 
         passed, evidence, error = self._poll(check, timeout_ms)
         return self._result("assert_text", passed, evidence, started=started, error=error)
@@ -199,10 +208,10 @@ class Assertions:
             try:
                 actual = self.session.page.locator(selector).count()
             except PlaywrightError as error:
-                return False, _clip(f"could not count {selector!r}"), short_error(error)
+                return False, self._clip(f"could not count {selector!r}"), short_error(error)
             passed = actual == expected
             evidence = f"found {actual} element(s) for {selector!r} (expected {expected})"
-            return passed, _clip(evidence), None
+            return passed, self._clip(evidence), None
 
         passed, evidence, error = self._poll(check, timeout_ms)
         return self._result("assert_count", passed, evidence, started=started, error=error)
@@ -224,6 +233,13 @@ class Assertions:
                 return passed, evidence, error
             time.sleep(_POLL_INTERVAL_S)
 
+    def _clip(self, text: str) -> str:
+        """Redact before clipping so a long secret cannot leave a fragment."""
+        if self.redactor is not None:
+            text = self.redactor.redact(text)
+        clipped, _ = truncate_text(text, _EVIDENCE_CHARS)
+        return clipped
+
     def _result(
         self,
         assertion: str,
@@ -233,19 +249,21 @@ class Assertions:
         started: float,
         error: str | None = None,
     ) -> AssertionResult:
+        evidence = self._clip(evidence)
+        url = self.session.current_url
+        if self.redactor is not None:
+            if url is not None:
+                url = self.redactor.redact(url)
+            if error is not None:
+                error = self.redactor.redact(error)
         return AssertionResult(
             assertion=assertion,
             passed=passed,
             evidence=evidence,
-            url=self.session.current_url,
+            url=url,
             duration_ms=round((time.perf_counter() - started) * 1000),
             error=error,
         )
-
-
-def _clip(text: str) -> str:
-    clipped, _ = truncate_text(text, _EVIDENCE_CHARS)
-    return clipped
 
 
 def _first_visible(locator: Locator, count: int) -> tuple[bool, str]:

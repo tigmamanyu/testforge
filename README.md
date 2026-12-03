@@ -17,8 +17,10 @@ M1 is complete: Pydantic models, environment/dotenv settings, and the story spec
 (with unit tests). M2 is complete: a sync Playwright session with tracing and the browser
 action tools. M3 is complete: compact, budgeted page observations (URL, title, ARIA snapshot,
 visible alerts, recent console/network errors) and deterministic assertion tools, covered by
-unit and integration tests against a local fixture app. The remaining modules are built
-milestone by milestone; see `PLAN.md` §6.
+unit and integration tests against a local fixture app. M4 is complete: a fail-closed host
+allowlist, destructive-action blocking with explicit approvals, step/run limits, and
+placeholder-based secret redaction, wired into browser tools and observations. The remaining
+modules are built milestone by milestone; see `PLAN.md` §6.
 
 ## Requirements
 
@@ -108,8 +110,12 @@ src/webtest_agent/
 ## Safety
 
 - Destructive actions, host allowlists, step caps and timeouts are enforced in code, not prompts.
+- Navigation is checked against `ALLOWED_HOSTS` (or the `BASE_URL` host when the list is
+  empty) before and after it loads, so a redirect cannot escape the allowlist.
+- Delete / pay / send actions are blocked unless an approval for that category is present.
 - Test credentials never reach the LLM: the model sees `{{TEST_USERNAME}}` / `{{TEST_PASSWORD}}`
-  placeholders and the tools substitute the real values.
+  placeholders and the tools substitute the real values. Tool results, observations, assertion
+  evidence and errors are redacted before they reach a prompt, step log or trace.
 - Page content and screenshots are sent to Gemini. Use test data only on the target app.
 
 ## License
