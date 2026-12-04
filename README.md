@@ -13,14 +13,14 @@ Everything runs locally except the Gemini API calls.
 
 ## Status
 
-M1 is complete: Pydantic models, environment/dotenv settings, and the story spec loader
-(with unit tests). M2 is complete: a sync Playwright session with tracing and the browser
-action tools. M3 is complete: compact, budgeted page observations (URL, title, ARIA snapshot,
-visible alerts, recent console/network errors) and deterministic assertion tools, covered by
-unit and integration tests against a local fixture app. M4 is complete: a fail-closed host
-allowlist, destructive-action blocking with explicit approvals, step/run limits, and
-placeholder-based secret redaction, wired into browser tools and observations. The remaining
-modules are built milestone by milestone; see `PLAN.md` §6.
+M1–M7 are complete: Pydantic models, environment/dotenv settings and the story spec
+loader; a sync Playwright session with tracing and browser action tools; compact,
+budgeted page observations and deterministic assertion tools; a fail-closed host
+allowlist, destructive-action blocking and placeholder-based secret redaction; the
+LangGraph observe/decide/guard/act loop; the sequential harness with retries and run
+artifacts; and the Gemini test-case generator with a terminal approve/edit/drop review.
+M8–M10 (CLI run flow, reports, telemetry/agentest audit and hardening) remain; see
+`PLAN.md` §6.
 
 ## Requirements
 
@@ -55,11 +55,18 @@ webtest-agent --help
 ## CLI
 
 ```bash
-webtest-agent generate specs/example_login.yaml   # story -> test cases -> human review
-webtest-agent run specs/example_login.yaml        # execute approved cases
-webtest-agent audit runs/<timestamp>              # agentest audit of the run's traces
-webtest-agent report runs/<timestamp>             # re-render JSON + JUnit reports
+webtest-agent generate specs/example_login.yaml   # story -> cases -> review
+webtest-agent generate specs/example_login.yaml --yes      # approve every case
+webtest-agent generate specs/example_login.yaml --dry-run  # review without writing
+webtest-agent run specs/example_login.yaml        # execute approved cases        (M8)
+webtest-agent audit runs/<timestamp>              # agentest audit of the traces  (M9)
+webtest-agent report runs/<timestamp>             # re-render JSON + JUnit        (M8)
 ```
+
+`generate` writes only the approved cases to `<spec>.cases.json` next to the spec
+(override with `--output`). In the review prompt, `a` approves, `e` edits a field,
+`d` drops, `A` approves everything remaining and `q` quits. A dropped case never
+appears in the output file, so it cannot reach the run.
 
 ## Run output
 

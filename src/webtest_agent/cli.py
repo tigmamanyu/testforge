@@ -11,6 +11,24 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+from rich.console import Console
+from rich.markup import escape
+
+from webtest_agent.config import ConfigError, get_settings
+from webtest_agent.generator import (
+    DEFAULT_MAX_CASES,
+    GenerationError,
+    GeneratorConfig,
+    TestCaseGenerator,
+)
+from webtest_agent.review import (
+    ReviewError,
+    RichPrompter,
+    review_cases,
+    write_review,
+)
+from webtest_agent.safety.redact import SecretRedactor
+from webtest_agent.spec_loader import SpecError, load_spec
 
 app = typer.Typer(
     name="webtest-agent",
@@ -31,9 +49,99 @@ def _todo(milestone: str) -> None:
 
 
 @app.command()
-def generate(spec: SpecArg) -> None:
+def generate(
+    spec: SpecArg,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Where to write the approved cases (default: next to the spec).",
+        ),
+    ] = None,
+    approve_all: Annotated[
+        bool,
+        typer.Option(
+            "--yes",
+            "-y",
+            help="Approve every generated case without prompting.",
+        ),
+    ] = False,
+    max_cases: Annotated[
+        int,
+        typer.Option(
+            "--max-cases",
+            min=1,
+            max=25,
+            help="Upper bound on the number of generated cases.",
+        ),
+    ] = DEFAULT_MAX_CASES,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Generate and review, but do not write an approved-cases file.",
+        ),
+    ] = False,
+) -> None:
     """Generate test cases from a story spec and review them before execution."""
-    _todo("M7")
+    console = Console()
+    try:
+        settings = get_settings()
+        story = load_spec(spec)
+        redactor = SecretRedactor.from_settings(settings)
+        model_name = settings.gemini_model or "the configured model"
+        console.print(
+            f"Generating test cases for [bold]{escape(story.id)}[/bold] with "
+            f"[bold]{escape(model_name)}[/bold]..."
+        )
+        generator = TestCaseGenerator(
+            settings=settings,
+            config=GeneratorConfig(max_cases=max_cases),
+            redactor=redactor,
+        )
+        cases = generator.generate(story)
+    except (ConfigError, SpecError, GenerationError, ValueError) as error:
+        console.print(f"[red]Error:[/red] {escape(str(error))}")
+        raise typer.Exit(code=1) from error
+
+    console.print(f"Generated [bold]{len(cases)}[/bold] case(s).")
+    try:
+        result = review_cases(
+            cases,
+            prompter=RichPrompter(console=console, redactor=redactor),
+            auto_approve=approve_all,
+            redactor=redactor,
+        )
+    except ReviewError as error:
+        console.print(f"[red]Error:[/red] {escape(str(error))}")
+        raise typer.Exit(code=1) from error
+
+    counts = result.summary()
+    console.print(
+        f"Approved [bold]{counts['approved']}[/bold] of {counts['generated']} case(s); "
+        f"dropped {counts['dropped']}, edited {counts['edited']}."
+    )
+    if not result.approved:
+        console.print("[yellow]No cases approved; nothing to run.[/yellow]")
+        return
+    if dry_run:
+        console.print("[yellow]Dry run: no file written.[/yellow]")
+        return
+
+    target = output or spec.with_name(f"{spec.stem}.cases.json")
+    try:
+        written = write_review(
+            result,
+            target,
+            story=story,
+            model=settings.gemini_model,
+            redactor=redactor,
+        )
+    except ReviewError as error:
+        console.print(f"[red]Error:[/red] {escape(str(error))}")
+        raise typer.Exit(code=1) from error
+    console.print(f"Approved cases written to [bold]{escape(str(written))}[/bold].")
 
 
 @app.command()
