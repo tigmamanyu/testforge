@@ -179,6 +179,7 @@ class TestResult(_Model):
     steps: list[StepResult] = Field(default_factory=list)
     artifacts_dir: str | None = None
     error: str | None = None
+    attempts: int = Field(default=1, ge=1)
 
     @field_validator("started_at", "finished_at")
     @classmethod

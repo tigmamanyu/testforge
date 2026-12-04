@@ -117,6 +117,18 @@ def test_test_result_exposes_passed_property() -> None:
     assert make_result("tc-2", models.TestStatus.FAIL).passed is False
 
 
+def test_test_result_records_attempts_and_rejects_zero() -> None:
+    assert make_result("tc-1", models.TestStatus.PASS).attempts == 1
+
+    with pytest.raises(ValidationError):
+        models.TestResult(
+            case_id="tc-1",
+            title="Login",
+            status=models.TestStatus.PASS,
+            attempts=0,
+        )
+
+
 def test_test_result_normalises_naive_timestamps_to_utc() -> None:
     result = models.TestResult(
         case_id="tc-1",
