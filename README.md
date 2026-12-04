@@ -13,14 +13,14 @@ Everything runs locally except the Gemini API calls.
 
 ## Status
 
-M1–M7 are complete: Pydantic models, environment/dotenv settings and the story spec
+M1–M8 are complete: Pydantic models, environment/dotenv settings and the story spec
 loader; a sync Playwright session with tracing and browser action tools; compact,
 budgeted page observations and deterministic assertion tools; a fail-closed host
 allowlist, destructive-action blocking and placeholder-based secret redaction; the
 LangGraph observe/decide/guard/act loop; the sequential harness with retries and run
-artifacts; and the Gemini test-case generator with a terminal approve/edit/drop review.
-M8–M10 (CLI run flow, reports, telemetry/agentest audit and hardening) remain; see
-`PLAN.md` §6.
+artifacts; the Gemini test-case generator with a terminal approve/edit/drop review; and
+the `generate` / `run` / `report` CLI with a live step panel, JSON and JUnit output.
+M9–M10 (telemetry/agentest audit and hardening) remain; see `PLAN.md` §6.
 
 ## Requirements
 
@@ -55,18 +55,26 @@ webtest-agent --help
 ## CLI
 
 ```bash
-webtest-agent generate specs/example_login.yaml   # story -> cases -> review
+webtest-agent generate specs/example_login.yaml            # story -> cases -> review
 webtest-agent generate specs/example_login.yaml --yes      # approve every case
 webtest-agent generate specs/example_login.yaml --dry-run  # review without writing
-webtest-agent run specs/example_login.yaml        # execute approved cases        (M8)
-webtest-agent audit runs/<timestamp>              # agentest audit of the traces  (M9)
-webtest-agent report runs/<timestamp>             # re-render JSON + JUnit        (M8)
+webtest-agent run specs/example_login.yaml                 # execute approved cases
+webtest-agent run specs/example_login.yaml --no-generate   # require an existing cases file
+webtest-agent run specs/example_login.yaml --no-live       # plain summary for CI
+webtest-agent audit runs/<timestamp>                       # agentest audit of the traces (M9)
+webtest-agent report runs/<timestamp>                      # re-render JSON + JUnit
 ```
 
 `generate` writes only the approved cases to `<spec>.cases.json` next to the spec
 (override with `--output`). In the review prompt, `a` approves, `e` edits a field,
 `d` drops, `A` approves everything remaining and `q` quits. A dropped case never
 appears in the output file, so it cannot reach the run.
+
+`run` uses that file when it exists. If it is missing, the command generates and
+reviews cases first (pass `--no-generate` to make that an error instead). The run
+exit code is `0` only when every case passed; a genuine `fail` or an infrastructure
+`error` exits `1`, while configuration and usage errors also exit non-zero. The live
+panel is skipped automatically when output is redirected, so CI logs stay readable.
 
 ## Run output
 

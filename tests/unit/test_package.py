@@ -18,16 +18,9 @@ def test_cli_help_lists_all_commands() -> None:
         assert command in result.output
 
 
-def test_remaining_stub_commands_exit_nonzero(tmp_path) -> None:
-    spec = tmp_path / "spec.yaml"
-    spec.write_text("id: smoke\n", encoding="utf-8")
+def test_audit_is_still_a_m9_stub(tmp_path) -> None:
+    result = CliRunner().invoke(app, ["audit", str(tmp_path)])
 
-    for args in (
-        ["run", str(spec)],
-        ["audit", str(tmp_path)],
-        ["report", str(tmp_path)],
-    ):
-        result = CliRunner().invoke(app, args)
-
-        assert result.exit_code == 2
-        assert "not implemented" in result.output
+    assert result.exit_code == 2
+    assert "not implemented" in result.output
+    assert "M9" in result.output

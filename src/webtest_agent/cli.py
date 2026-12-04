@@ -1,28 +1,46 @@
 """Typer entrypoint for webtest-agent.
 
-The commands below are registered as stubs during project setup so that the
-console script and ``--help`` work. Each is implemented in the milestone that
-owns it (see PLAN.md §6): generate in M7, run in M8, audit in M9, report in M8.
+The commands mirror the flow in PLAN.md §2:
+
+``generate``  story -> test cases -> human review -> approved cases file (M7)
+``run``       approved cases -> harness -> live stream -> JSON + JUnit (M8)
+``report``    completed run folder -> re-rendered JSON + JUnit (M8)
+``audit``     completed run folder -> agentest verdict (M9)
+
+A missing approved-cases file is not silently guessed at: ``run`` either
+generates and reviews cases interactively (the default) or fails with a clear
+hint when ``--no-generate`` is used. The harness remains the only place that
+drives the browser, so the CLI stays a thin orchestration layer.
 """
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Annotated
 
 import typer
+from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape
 
-from webtest_agent.config import ConfigError, get_settings
+from webtest_agent.config import ConfigError, Settings, get_settings
 from webtest_agent.generator import (
     DEFAULT_MAX_CASES,
     GenerationError,
     GeneratorConfig,
     TestCaseGenerator,
 )
+from webtest_agent.harness.artifacts import ArtifactError, RunArtifacts
+from webtest_agent.harness.runner import HarnessConfigError, run_cases
+from webtest_agent.models import Story, TestCase, format_validation_error
+from webtest_agent.reporting import ReportError
+from webtest_agent.reporting.console import RunConsole, print_summary
+from webtest_agent.reporting.json_report import load_json_report, write_json_report
+from webtest_agent.reporting.junit_report import write_junit_report
 from webtest_agent.review import (
     ReviewError,
+    ReviewResult,
     RichPrompter,
     review_cases,
     write_review,
@@ -38,14 +56,119 @@ app = typer.Typer(
 )
 
 _NOT_IMPLEMENTED = "not implemented yet; see PLAN.md §6 for the owning milestone"
+DEFAULT_RUNS_DIR = Path("runs")
 
 SpecArg = Annotated[Path, typer.Argument(help="Path to a story spec file (YAML).", exists=True)]
 RunDirArg = Annotated[Path, typer.Argument(help="Run folder produced by `run`.", exists=True)]
 
 
+class CliError(RuntimeError):
+    """Raised for a user-facing CLI problem that is not a layer-specific error."""
+
+
 def _todo(milestone: str) -> None:
     typer.secho(f"{_NOT_IMPLEMENTED} ({milestone}).", fg="yellow", err=True)
     raise typer.Exit(code=2)
+
+
+def _print_error(console: Console, error: BaseException) -> None:
+    console.print(f"[red]Error:[/red] {escape(str(error))}")
+
+
+def _default_cases_path(spec: Path) -> Path:
+    """Return the approved-cases file written by ``generate``."""
+    return spec.with_name(f"{spec.stem}.cases.json")
+
+
+def _generate_and_review(
+    story: Story,
+    *,
+    settings: Settings,
+    redactor: SecretRedactor,
+    max_cases: int,
+    approve_all: bool,
+    console: Console,
+) -> ReviewResult:
+    """Generate cases and run the terminal review, without writing anything."""
+    model_name = settings.gemini_model or "the configured model"
+    console.print(
+        f"Generating test cases for [bold]{escape(story.id)}[/bold] with "
+        f"[bold]{escape(model_name)}[/bold]..."
+    )
+    generator = TestCaseGenerator(
+        settings=settings,
+        config=GeneratorConfig(max_cases=max_cases),
+        redactor=redactor,
+    )
+    cases = generator.generate(story)
+    console.print(f"Generated [bold]{len(cases)}[/bold] case(s).")
+    return review_cases(
+        cases,
+        prompter=RichPrompter(console=console, redactor=redactor),
+        auto_approve=approve_all,
+        redactor=redactor,
+    )
+
+
+def _print_review_counts(console: Console, result: ReviewResult) -> None:
+    counts = result.summary()
+    console.print(
+        f"Approved [bold]{counts['approved']}[/bold] of {counts['generated']} case(s); "
+        f"dropped {counts['dropped']}, edited {counts['edited']}."
+    )
+
+
+def _load_cases(path: Path) -> list[TestCase]:
+    """Load and validate approved cases from a generate or run folder file."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError as error:
+        raise CliError(
+            f"No approved cases found at {path}. Run `webtest-agent generate` or "
+            "pass --cases."
+        ) from error
+    except OSError as error:
+        raise CliError(f"could not read cases file {path}: {error}") from error
+
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise CliError(f"cases file {path} is not valid JSON: {error}") from error
+
+    if isinstance(payload, list):
+        raw_cases = payload
+    elif isinstance(payload, dict):
+        raw_cases = payload.get("cases")
+    else:
+        raise CliError(
+            f"cases file {path} must contain a JSON object or list, "
+            f"got {type(payload).__name__}"
+        )
+
+    if not isinstance(raw_cases, list) or not raw_cases:
+        raise CliError(
+            f"cases file {path} contains no approved cases. "
+            "Run `webtest-agent generate <spec>` first."
+        )
+
+    try:
+        cases = [TestCase.model_validate(item) for item in raw_cases]
+    except ValidationError as error:
+        raise CliError(
+            format_validation_error(error, source=f"cases file {path}")
+        ) from error
+
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    for case in cases:
+        if case.id in seen:
+            duplicates.add(case.id)
+        seen.add(case.id)
+    if duplicates:
+        raise CliError(
+            "cases file contains duplicate case id(s): " + ", ".join(sorted(duplicates))
+        )
+    return cases
 
 
 @app.command()
@@ -86,42 +209,24 @@ def generate(
 ) -> None:
     """Generate test cases from a story spec and review them before execution."""
     console = Console()
+    redactor = SecretRedactor()
     try:
         settings = get_settings()
-        story = load_spec(spec)
         redactor = SecretRedactor.from_settings(settings)
-        model_name = settings.gemini_model or "the configured model"
-        console.print(
-            f"Generating test cases for [bold]{escape(story.id)}[/bold] with "
-            f"[bold]{escape(model_name)}[/bold]..."
-        )
-        generator = TestCaseGenerator(
+        story = load_spec(spec)
+        result = _generate_and_review(
+            story,
             settings=settings,
-            config=GeneratorConfig(max_cases=max_cases),
             redactor=redactor,
+            max_cases=max_cases,
+            approve_all=approve_all,
+            console=console,
         )
-        cases = generator.generate(story)
-    except (ConfigError, SpecError, GenerationError, ValueError) as error:
-        console.print(f"[red]Error:[/red] {escape(str(error))}")
+    except (ConfigError, SpecError, GenerationError, ReviewError, CliError) as error:
+        _print_error(console, error)
         raise typer.Exit(code=1) from error
 
-    console.print(f"Generated [bold]{len(cases)}[/bold] case(s).")
-    try:
-        result = review_cases(
-            cases,
-            prompter=RichPrompter(console=console, redactor=redactor),
-            auto_approve=approve_all,
-            redactor=redactor,
-        )
-    except ReviewError as error:
-        console.print(f"[red]Error:[/red] {escape(str(error))}")
-        raise typer.Exit(code=1) from error
-
-    counts = result.summary()
-    console.print(
-        f"Approved [bold]{counts['approved']}[/bold] of {counts['generated']} case(s); "
-        f"dropped {counts['dropped']}, edited {counts['edited']}."
-    )
+    _print_review_counts(console, result)
     if not result.approved:
         console.print("[yellow]No cases approved; nothing to run.[/yellow]")
         return
@@ -129,7 +234,7 @@ def generate(
         console.print("[yellow]Dry run: no file written.[/yellow]")
         return
 
-    target = output or spec.with_name(f"{spec.stem}.cases.json")
+    target = output or _default_cases_path(spec)
     try:
         written = write_review(
             result,
@@ -139,7 +244,7 @@ def generate(
             redactor=redactor,
         )
     except ReviewError as error:
-        console.print(f"[red]Error:[/red] {escape(str(error))}")
+        _print_error(console, error)
         raise typer.Exit(code=1) from error
     console.print(f"Approved cases written to [bold]{escape(str(written))}[/bold].")
 
@@ -147,25 +252,184 @@ def generate(
 @app.command()
 def run(
     spec: SpecArg,
-    resume_run: Annotated[
+    cases: Annotated[
         Path | None,
-        typer.Option("--resume", help="Re-run the approved cases from an existing run folder."),
+        typer.Option(
+            "--cases",
+            "-c",
+            help="Approved cases JSON (default: <spec>.cases.json next to the spec).",
+        ),
     ] = None,
+    runs_dir: Annotated[
+        Path,
+        typer.Option(
+            "--runs-dir",
+            help="Parent folder for run artifacts.",
+        ),
+    ] = DEFAULT_RUNS_DIR,
+    run_id: Annotated[
+        str | None,
+        typer.Option(
+            "--run-id",
+            help="Folder name for this run (default: a UTC timestamp).",
+        ),
+    ] = None,
+    max_cases: Annotated[
+        int,
+        typer.Option(
+            "--max-cases",
+            min=1,
+            max=25,
+            help="Upper bound when run generates missing cases.",
+        ),
+    ] = DEFAULT_MAX_CASES,
+    approve_all: Annotated[
+        bool,
+        typer.Option(
+            "--yes",
+            "-y",
+            help="Approve every generated case when no approved file exists.",
+        ),
+    ] = False,
+    generate_missing: Annotated[
+        bool,
+        typer.Option(
+            "--generate/--no-generate",
+            help="Generate and review cases when no approved-cases file exists.",
+        ),
+    ] = True,
+    regenerate: Annotated[
+        bool,
+        typer.Option(
+            "--regenerate",
+            help="Generate and review fresh cases even when an approved file exists.",
+        ),
+    ] = False,
+    live: Annotated[
+        bool,
+        typer.Option(
+            "--live/--no-live",
+            help="Show the live step panel while cases execute.",
+        ),
+    ] = True,
 ) -> None:
     """Execute approved test cases against the target application."""
-    _todo("M8")
+    console = Console()
+    redactor = SecretRedactor()
+    try:
+        settings = get_settings()
+        redactor = SecretRedactor.from_settings(settings)
+        settings.require_google_api_key()
+        settings.require_gemini_model()
+        story = load_spec(spec)
+        cases_path = cases or _default_cases_path(spec)
+        if regenerate and not generate_missing:
+            raise CliError("--regenerate cannot be combined with --no-generate.")
+
+        if regenerate or not cases_path.exists():
+            if not generate_missing:
+                raise CliError(
+                    f"No approved cases found at {cases_path}. Run "
+                    f"`webtest-agent generate {spec}` or pass --cases."
+                )
+            console.print(
+                f"No approved cases at [bold]{escape(str(cases_path))}[/bold]; "
+                "generating and reviewing them now."
+            )
+            review_result = _generate_and_review(
+                story,
+                settings=settings,
+                redactor=redactor,
+                max_cases=max_cases,
+                approve_all=approve_all,
+                console=console,
+            )
+            _print_review_counts(console, review_result)
+            if not review_result.approved:
+                raise CliError("No cases were approved; nothing to run.")
+            written = write_review(
+                review_result,
+                cases_path,
+                story=story,
+                model=settings.gemini_model,
+                redactor=redactor,
+            )
+            console.print(
+                f"Approved cases written to [bold]{escape(str(written))}[/bold]."
+            )
+
+        approved = _load_cases(cases_path)
+        artifacts = RunArtifacts.create(runs_dir, run_id=run_id, redactor=redactor)
+        run_console = RunConsole(console=console, redactor=redactor, use_live=live)
+        run_console.configure(
+            run_id=artifacts.run_id,
+            spec_id=story.id,
+            base_url=story.base_url,
+            cases=approved,
+            model=settings.gemini_model,
+        )
+
+        with run_console:
+            report = run_cases(
+                approved,
+                story=story,
+                settings=settings,
+                artifacts=artifacts,
+                on_step=run_console.on_step,
+                on_case=run_console.on_case,
+            )
+            run_console.finish(report)
+
+        write_json_report(report, artifacts.results_path, redactor=redactor)
+        junit_path = write_junit_report(
+            report, artifacts.junit_path, redactor=redactor
+        )
+    except (
+        ConfigError,
+        SpecError,
+        GenerationError,
+        ReviewError,
+        CliError,
+        HarnessConfigError,
+        ArtifactError,
+        ReportError,
+    ) as error:
+        _print_error(console, error)
+        raise typer.Exit(code=1) from error
+
+    console.print(f"Run folder: [bold]{escape(str(artifacts.root))}[/bold]")
+    console.print(f"JSON report: [bold]{escape(str(artifacts.results_path))}[/bold]")
+    console.print(f"JUnit report: [bold]{escape(str(junit_path))}[/bold]")
+    if report.failed_count or report.error_count:
+        raise typer.Exit(code=1)
 
 
 @app.command()
 def audit(run_dir: RunDirArg) -> None:
-    """Audit a completed run's traces with agentest."""
+    """Audit a completed run's traces with agentest (M9)."""
     _todo("M9")
 
 
 @app.command()
 def report(run_dir: RunDirArg) -> None:
     """Re-render the JSON and JUnit reports for a completed run."""
-    _todo("M8")
+    console = Console()
+    # Reports on disk were already redacted by the harness; the default
+    # redactor keeps the well-known credential shapes masked as a second line.
+    redactor = SecretRedactor()
+    try:
+        run_report, results_path = load_json_report(run_dir)
+        json_path = write_json_report(run_report, results_path, redactor=redactor)
+        junit_path = write_junit_report(
+            run_report, Path(run_dir) / "junit.xml", redactor=redactor
+        )
+    except ReportError as error:
+        _print_error(console, error)
+        raise typer.Exit(code=1) from error
+
+    print_summary(run_report, console=console, redactor=redactor)
+    console.print(f"JSON report: [bold]{escape(str(json_path))}[/bold]")
+    console.print(f"JUnit report: [bold]{escape(str(junit_path))}[/bold]")
 
 
 if __name__ == "__main__":
