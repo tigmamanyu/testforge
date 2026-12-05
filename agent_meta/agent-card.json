@@ -25,7 +25,10 @@
       "name": "Execute test cases",
       "description": "Drives a real browser through approved test cases and records evidence for each assertion.",
       "tags": ["testing", "browser", "playwright"],
-      "examples": ["Run the approved login smoke tests."]
+      "examples": [
+        "Log in with the test account and reach the dashboard.",
+        "Run the approved login smoke tests."
+      ]
     }
   ]
 }

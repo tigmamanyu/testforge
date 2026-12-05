@@ -18,9 +18,8 @@ def test_cli_help_lists_all_commands() -> None:
         assert command in result.output
 
 
-def test_audit_is_still_a_m9_stub(tmp_path) -> None:
+def test_audit_reports_a_missing_run_folder_clearly(tmp_path) -> None:
     result = CliRunner().invoke(app, ["audit", str(tmp_path)])
 
-    assert result.exit_code == 2
-    assert "not implemented" in result.output
-    assert "M9" in result.output
+    assert result.exit_code == 1
+    assert "No results file found" in result.output

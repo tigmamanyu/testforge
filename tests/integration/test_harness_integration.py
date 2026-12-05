@@ -196,6 +196,16 @@ def test_run_folder_contains_reports_steps_traces_and_failure_screenshots(
     results_payload = json.loads((run_root / "results.json").read_text(encoding="utf-8"))
     assert {item["status"] for item in results_payload["results"]} == {"pass", "fail"}
 
+    trace_files = sorted((run_root / "traces").glob("*.otlp.jsonl"))
+    assert len(trace_files) == 2
+    trace_text = "\n".join(path.read_text(encoding="utf-8") for path in trace_files)
+    assert '"stringValue": "invoke_agent"' in trace_text
+    assert '"stringValue": "chat"' in trace_text
+    assert '"name": "execute_tool navigate"' in trace_text
+    assert "gen_ai.evaluation.result" in trace_text
+    assert '\\"role\\": \\"user\\"' in trace_text
+    assert "hunter2" not in trace_text
+
 
 def test_an_infrastructure_error_is_retried_and_keeps_both_traces(
     browser_manager: BrowserManager,
@@ -238,3 +248,10 @@ def test_an_infrastructure_error_is_retried_and_keeps_both_traces(
     # The first attempt failed before any tool call; the retry recorded its steps.
     assert records
     assert all(record["attempt"] == 2 for record in records)
+
+    trace_files = sorted((case_dir.parents[1] / "traces").glob("*.otlp.jsonl"))
+    assert len(trace_files) == 2
+    assert {path.name for path in trace_files} == {
+        "pass-1-attempt1.otlp.jsonl",
+        "pass-1-attempt2.otlp.jsonl",
+    }

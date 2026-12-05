@@ -50,6 +50,7 @@ from webtest_agent.models import (
 )
 from webtest_agent.safety.guardrails import Guardrails
 from webtest_agent.safety.redact import SecretRedactor
+from webtest_agent.telemetry.otel import TelemetryRecorder
 
 StepListener = Callable[[str, StepResult], None]
 CaseListener = Callable[[TestResult], None]
@@ -116,6 +117,7 @@ class TestRunner:
         on_step: StepListener | None = None,
         on_case: CaseListener | None = None,
         redactor: SecretRedactor | None = None,
+        telemetry: TelemetryRecorder | None = None,
     ) -> None:
         if max_attempts < 1:
             raise HarnessConfigError("max_attempts must be at least 1")
@@ -133,6 +135,9 @@ class TestRunner:
         self.on_step = on_step
         self.on_case = on_case
         self.redactor = redactor or artifacts.redactor
+        self.telemetry = telemetry or TelemetryRecorder(
+            artifacts.traces_dir, redactor=self.redactor
+        )
         self._manager = manager
         self._owns_manager = manager is None
 
@@ -274,6 +279,12 @@ class TestRunner:
             except Exception:  # a console listener must not break a test
                 pass
 
+        telemetry = self.telemetry.case(
+            case_id=case.id,
+            input_text=case.goal,
+            attempt=attempt,
+            conversation_id=f"{self.artifacts.run_id}/{case.id}",
+        )
         try:
             result = run_test_case(
                 case,
@@ -284,6 +295,7 @@ class TestRunner:
                 prompt_config=PromptConfig.from_settings(self.settings),
                 on_step=record_step,
                 redactor=self.redactor,
+                telemetry=telemetry,
             )
             outcome = AttemptOutcome(
                 status=result.status,
@@ -300,9 +312,18 @@ class TestRunner:
                 status=TestStatus.ERROR, reason=message, error=message, duration_ms=elapsed()
             )
         finally:
-            if outcome.status is not TestStatus.PASS:
-                artifacts.capture_screenshot(session, attempt=attempt)
-            session.close()
+            try:
+                if outcome.status is not TestStatus.PASS:
+                    artifacts.capture_screenshot(session, attempt=attempt)
+            finally:
+                session.close()
+                telemetry.finish(
+                    status=outcome.status,
+                    reason=outcome.reason,
+                    output_text=outcome.reason,
+                    duration_ms=outcome.duration_ms or elapsed(),
+                    error=outcome.error,
+                )
 
         return AttemptOutcome(
             status=outcome.status,
@@ -388,6 +409,7 @@ def run_cases(
     on_step: StepListener | None = None,
     on_case: CaseListener | None = None,
     redactor: SecretRedactor | None = None,
+    telemetry: TelemetryRecorder | None = None,
 ) -> RunReport:
     """Run approved cases sequentially and return the app verdict.
 
@@ -441,6 +463,7 @@ def run_cases(
         on_step=on_step,
         on_case=on_case,
         redactor=resolved_redactor,
+        telemetry=telemetry,
     )
     try:
         return runner.run(cases)

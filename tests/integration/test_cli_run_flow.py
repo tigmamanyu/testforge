@@ -178,3 +178,17 @@ def test_cli_run_produces_json_and_junit_with_real_browser_artifacts(
     assert (run_root / "artifacts" / "pass-1" / "trace.zip").is_file()
     assert (run_root / "artifacts" / "pass-1" / "steps.jsonl").is_file()
     assert "1 passed" in outcome.output
+
+    # M9: the audit is a second, clearly separate verdict. When agentest is not
+    # installed the run must still succeed and say so instead of failing the app.
+    audit = payload["audit"]
+    if audit is None:
+        assert "Agent audit skipped" in outcome.output
+    else:
+        assert audit["agentest_schema"] == "agentest.verdicts/1"
+        assert audit["counts"]["pass"] + audit["counts"]["fail"] == audit["decided"]
+        assert audit["decided"] > 0
+        assert audit["total"] > audit["decided"]
+        assert "separate from the app verdict" in outcome.output
+        assert (run_root / "audit" / "verdicts.json").is_file()
+        assert (run_root / "audit" / "agentest.log").is_file()

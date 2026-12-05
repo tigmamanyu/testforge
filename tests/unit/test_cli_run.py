@@ -302,6 +302,13 @@ def test_report_rerenders_json_and_junit_for_a_run_folder(tmp_path: Path) -> Non
                 duration_ms=10,
             )
         ],
+        audit={
+            "tool": {"name": "agentest", "version": "3.8.0"},
+            "counts": {"pass": 2, "fail": 0, "n/a": 1, "not-run": 0},
+            "total": 3,
+            "decided": 2,
+            "results": [],
+        },
         finished_at=utcnow(),
     )
     write_json_report(report, run_dir / "results.json")
@@ -313,6 +320,8 @@ def test_report_rerenders_json_and_junit_for_a_run_folder(tmp_path: Path) -> Non
     payload = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
     assert payload["summary"]["passed"] == 1
     assert "Run summary" in outcome.output
+    assert "separate from the app verdict" in outcome.output
+    assert "2/3 checks decided" in outcome.output
     assert "JSON report" in outcome.output
     assert "JUnit report" in outcome.output
 

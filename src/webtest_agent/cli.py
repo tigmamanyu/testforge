@@ -24,6 +24,12 @@ from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape
 
+from webtest_agent.audit.agentest_runner import (
+    AuditError,
+    audit_findings,
+    audit_headline,
+    run_audit,
+)
 from webtest_agent.config import ConfigError, Settings, get_settings
 from webtest_agent.generator import (
     DEFAULT_MAX_CASES,
@@ -55,7 +61,6 @@ app = typer.Typer(
     add_completion=False,
 )
 
-_NOT_IMPLEMENTED = "not implemented yet; see PLAN.md §6 for the owning milestone"
 DEFAULT_RUNS_DIR = Path("runs")
 
 SpecArg = Annotated[Path, typer.Argument(help="Path to a story spec file (YAML).", exists=True)]
@@ -66,13 +71,21 @@ class CliError(RuntimeError):
     """Raised for a user-facing CLI problem that is not a layer-specific error."""
 
 
-def _todo(milestone: str) -> None:
-    typer.secho(f"{_NOT_IMPLEMENTED} ({milestone}).", fg="yellow", err=True)
-    raise typer.Exit(code=2)
-
-
 def _print_error(console: Console, error: BaseException) -> None:
     console.print(f"[red]Error:[/red] {escape(str(error))}")
+
+
+def _print_audit(console: Console, summary: dict[str, object], *, limit: int = 20) -> None:
+    """Print the agent verdict without touching the app-verdict counts."""
+    console.print(audit_headline(summary))
+    findings = audit_findings(summary)
+    for item in findings[:limit]:
+        identifier = escape(str(item.get("id") or "?"))
+        status = escape(str(item.get("status") or "?"))
+        detail = escape(str(item.get("detail") or ""))
+        console.print(f"  [red]{identifier}[/red] {status}: {detail}")
+    if len(findings) > limit:
+        console.print(f"  ... and {len(findings) - limit} more check(s); see the audit folder.")
 
 
 def _default_cases_path(spec: Path) -> Path:
@@ -312,6 +325,13 @@ def run(
             help="Show the live step panel while cases execute.",
         ),
     ] = True,
+    audit_enabled: Annotated[
+        bool,
+        typer.Option(
+            "--audit/--no-audit",
+            help="Audit the agent's own traces with agentest after the run.",
+        ),
+    ] = True,
 ) -> None:
     """Execute approved test cases against the target application."""
     console = Console()
@@ -384,6 +404,16 @@ def run(
         junit_path = write_junit_report(
             report, artifacts.junit_path, redactor=redactor
         )
+        if audit_enabled:
+            try:
+                summary = run_audit(artifacts.root, redactor=redactor)
+            except AuditError as error:
+                console.print(
+                    f"[yellow]Agent audit skipped:[/yellow] {escape(str(error))}"
+                )
+            else:
+                report.audit = summary
+                write_json_report(report, artifacts.results_path, redactor=redactor)
     except (
         ConfigError,
         SpecError,
@@ -400,14 +430,70 @@ def run(
     console.print(f"Run folder: [bold]{escape(str(artifacts.root))}[/bold]")
     console.print(f"JSON report: [bold]{escape(str(artifacts.results_path))}[/bold]")
     console.print(f"JUnit report: [bold]{escape(str(junit_path))}[/bold]")
+    if report.audit is not None:
+        _print_audit(console, report.audit)
     if report.failed_count or report.error_count:
         raise typer.Exit(code=1)
 
 
 @app.command()
-def audit(run_dir: RunDirArg) -> None:
+def audit(
+    run_dir: RunDirArg,
+    card: Annotated[
+        Path | None,
+        typer.Option(
+            "--card",
+            exists=True,
+            dir_okay=False,
+            help="AgentCard JSON (default: agent_meta/agent-card.json).",
+        ),
+    ] = None,
+    tools: Annotated[
+        Path | None,
+        typer.Option(
+            "--tools",
+            exists=True,
+            dir_okay=False,
+            help="MCP tools/list JSON (default: agent_meta/tools.json).",
+        ),
+    ] = None,
+    mode: Annotated[
+        str,
+        typer.Option(
+            "--mode",
+            help="agentest mode: 'examples' (default) or 'strict'.",
+        ),
+    ] = "examples",
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict",
+            help="Exit 1 when agentest reports any failing check.",
+        ),
+    ] = False,
+) -> None:
     """Audit a completed run's traces with agentest (M9)."""
-    _todo("M9")
+    console = Console()
+    redactor = SecretRedactor()
+    try:
+        run_report, results_path = load_json_report(run_dir)
+        summary = run_audit(
+            run_dir,
+            card=card,
+            tools=tools,
+            mode=mode,
+            redactor=redactor,
+        )
+        run_report.audit = summary
+        write_json_report(run_report, results_path, redactor=redactor)
+    except (AuditError, ReportError) as error:
+        _print_error(console, error)
+        raise typer.Exit(code=1) from error
+
+    _print_audit(console, summary)
+    console.print(f"Audit folder: [bold]{escape(str(Path(run_dir) / 'audit'))}[/bold]")
+    if strict and (summary.get("counts") or {}).get("fail"):
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -428,6 +514,8 @@ def report(run_dir: RunDirArg) -> None:
         raise typer.Exit(code=1) from error
 
     print_summary(run_report, console=console, redactor=redactor)
+    if run_report.audit is not None:
+        _print_audit(console, run_report.audit)
     console.print(f"JSON report: [bold]{escape(str(json_path))}[/bold]")
     console.print(f"JUnit report: [bold]{escape(str(junit_path))}[/bold]")
 

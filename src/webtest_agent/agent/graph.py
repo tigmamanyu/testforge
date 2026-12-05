@@ -59,6 +59,11 @@ from webtest_agent.safety.guardrails import (
     TimeLimitExceededError,
 )
 from webtest_agent.safety.redact import SecretRedactor
+from webtest_agent.telemetry.otel import (
+    DEFAULT_PROVIDER,
+    CaseTelemetry,
+    text_message,
+)
 
 StepListener = Callable[[StepResult], None]
 
@@ -323,6 +328,116 @@ def _plain_text_protocol_error(content: Any) -> str:
     return f"reply with exactly one tool call, not plain text{suffix}."
 
 
+def _model_name(model: Any) -> str | None:
+    for attribute in ("model", "model_name"):
+        value = getattr(model, attribute, None)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _content_text(content: Any) -> str:
+    """Render LangChain message content (string or content blocks) as text."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, Sequence) and not isinstance(
+        content, (str, bytes, bytearray)
+    ):
+        chunks: list[str] = []
+        for part in content:
+            if isinstance(part, Mapping):
+                text = part.get("text") or part.get("content")
+                if text:
+                    chunks.append(str(text))
+            elif part:
+                chunks.append(str(part))
+        return " ".join(chunks)
+    return str(content)
+
+
+def _chat_input(messages: Sequence[Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        role = "system" if isinstance(message, SystemMessage) else "user"
+        out.append(text_message(role, _content_text(getattr(message, "content", ""))))
+    return out
+
+
+def _chat_output(response: Any, call_id: str | None) -> list[dict[str, Any]] | None:
+    text = _content_text(getattr(response, "content", ""))
+    calls = getattr(response, "tool_calls", None) or []
+    if not calls:
+        return [text_message("assistant", text)] if text else None
+
+    parts: list[dict[str, Any]] = []
+    if text:
+        parts.append({"type": "text", "content": text})
+    for index, call in enumerate(calls):
+        if not isinstance(call, Mapping):
+            continue
+        resolved = call.get("id") or call_id or f"call-{index}"
+        arguments = call.get("args") or {}
+        parts.append(
+            {
+                "type": "tool_call",
+                "id": str(resolved),
+                "name": str(call.get("name") or ""),
+                "arguments": dict(arguments) if isinstance(arguments, Mapping) else {},
+            }
+        )
+    return [{"role": "assistant", "parts": parts}]
+
+
+def _first_int(metadata: Mapping[str, Any], keys: Sequence[str]) -> int | None:
+    for key in keys:
+        value = metadata.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int) and value >= 0:
+            return value
+        if isinstance(value, float) and value.is_integer() and value >= 0:
+            return int(value)
+    return None
+
+
+def _response_usage(response: Any) -> tuple[int | None, int | None]:
+    """Read token usage from the common LangChain provider shapes."""
+    metadata = getattr(response, "usage_metadata", None)
+    if not isinstance(metadata, Mapping):
+        response_metadata = getattr(response, "response_metadata", None)
+        metadata = None
+        if isinstance(response_metadata, Mapping):
+            candidate = (
+                response_metadata.get("usage_metadata")
+                or response_metadata.get("token_usage")
+                or response_metadata
+            )
+            if isinstance(candidate, Mapping):
+                metadata = candidate
+    if not isinstance(metadata, Mapping):
+        return None, None
+    return (
+        _first_int(metadata, ("input_tokens", "prompt_tokens", "prompt_token_count")),
+        _first_int(
+            metadata,
+            ("output_tokens", "completion_tokens", "candidates_token_count"),
+        ),
+    )
+
+
+def _response_model(response: Any) -> str | None:
+    metadata = getattr(response, "response_metadata", None)
+    if isinstance(metadata, Mapping):
+        for key in ("model_name", "model"):
+            value = metadata.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return _model_name(response)
+
+
+
 @dataclass(slots=True)
 class _Runtime:
     """Everything a node needs, resolved once per test case."""
@@ -338,6 +453,9 @@ class _Runtime:
     expected: list[str]
     case_prompt: str
     on_step: StepListener | None
+    telemetry: CaseTelemetry | None = None
+    model_name: str | None = None
+    provider_name: str = DEFAULT_PROVIDER
     bound_model: Any = field(init=False)
 
     def __post_init__(self) -> None:
@@ -409,15 +527,50 @@ def build_agent_graph(runtime: _Runtime) -> CompiledStateGraph:
             SystemMessage(content=build_system_prompt(redactor=runtime.redactor)),
             HumanMessage(content=f"{runtime.case_prompt}\n\n{step_prompt}"),
         ]
+        started_ns = time.time_ns()
         try:
             response = runtime.bound_model.invoke(messages)
         except Exception as error:  # provider outage is an infrastructure error
+            if runtime.telemetry is not None:
+                ended_ns = time.time_ns()
+                runtime.telemetry.record_chat(
+                    input_messages=_chat_input(messages),
+                    request_model=runtime.model_name,
+                    provider_name=runtime.provider_name,
+                    duration_ms=max(0, round((ended_ns - started_ns) / 1_000_000)),
+                    started_ns=started_ns,
+                    ended_ns=ended_ns,
+                    error=short_error(error),
+                )
             return {
                 **finish_error(f"the model call failed: {short_error(error)}"),
                 "turn": turn,
             }
 
+        ended_ns = time.time_ns()
         parsed = parse_tool_call(response)
+        if isinstance(parsed, ToolCall) and parsed.call_id is None:
+            parsed = ToolCall(
+                name=parsed.name,
+                arguments=parsed.arguments,
+                call_id=f"call-{turn}",
+            )
+        if runtime.telemetry is not None:
+            input_tokens, output_tokens = _response_usage(response)
+            call_id = parsed.call_id if isinstance(parsed, ToolCall) else None
+            runtime.telemetry.record_chat(
+                input_messages=_chat_input(messages),
+                output_messages=_chat_output(response, call_id),
+                request_model=runtime.model_name,
+                response_model=_response_model(response) or runtime.model_name,
+                provider_name=runtime.provider_name,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                duration_ms=max(0, round((ended_ns - started_ns) / 1_000_000)),
+                started_ns=started_ns,
+                ended_ns=ended_ns,
+            )
+
         if isinstance(parsed, str):
             note = StepNote(tool="model", ok=False, summary=parsed)
             return {"turn": turn, "pending": None, "history": [note]}
@@ -574,6 +727,7 @@ def build_agent_graph(runtime: _Runtime) -> CompiledStateGraph:
         call = state.get("pending")
         if call is None:
             return {}
+        tool_started_ns = time.time_ns()
         try:
             outcome = _dispatch(call, runtime)
         except ToolArgumentError as error:
@@ -592,8 +746,24 @@ def build_agent_graph(runtime: _Runtime) -> CompiledStateGraph:
                 error=message,
                 url=runtime.session.current_url,
             )
+        tool_ended_ns = time.time_ns()
 
         arguments = safe_arguments(call.arguments)
+        if runtime.telemetry is not None:
+            runtime.telemetry.record_tool(
+                name=call.name,
+                arguments=arguments,
+                result=outcome.summary,
+                ok=outcome.ok,
+                reason=outcome.summary,
+                call_id=call.call_id,
+                url=outcome.url,
+                error=outcome.error,
+                duration_ms=outcome.duration_ms
+                or max(0, round((tool_ended_ns - tool_started_ns) / 1_000_000)),
+                started_ns=tool_started_ns,
+                ended_ns=tool_ended_ns,
+            )
         step = StepResult(
             index=len(state.get("steps", [])),
             tool=call.name,
@@ -666,6 +836,7 @@ def run_test_case(
     prompt_config: PromptConfig | None = None,
     redactor: SecretRedactor | None = None,
     on_step: StepListener | None = None,
+    telemetry: CaseTelemetry | None = None,
 ) -> AgentResult:
     """Run one approved test case through the agent graph.
 
@@ -696,6 +867,7 @@ def run_test_case(
     base_url = session.config.base_url or (settings.base_url if settings else None)
     allowed_hosts = tuple(entry.display() for entry in guardrails.hosts.entries)
     config = prompt_config or PromptConfig(max_steps=guardrails.max_steps)
+    model_name = _model_name(model) or (settings.gemini_model if settings is not None else None)
 
     runtime = _Runtime(
         session=session,
@@ -716,6 +888,8 @@ def run_test_case(
             redactor=runtime_redactor,
         ),
         on_step=on_step,
+        telemetry=telemetry,
+        model_name=model_name,
     )
     graph = build_agent_graph(runtime)
     guardrails.start()

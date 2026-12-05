@@ -19,8 +19,9 @@ budgeted page observations and deterministic assertion tools; a fail-closed host
 allowlist, destructive-action blocking and placeholder-based secret redaction; the
 LangGraph observe/decide/guard/act loop; the sequential harness with retries and run
 artifacts; the Gemini test-case generator with a terminal approve/edit/drop review; and
-the `generate` / `run` / `report` CLI with a live step panel, JSON and JUnit output.
-M9–M10 (telemetry/agentest audit and hardening) remain; see `PLAN.md` §6.
+the `generate` / `run` / `audit` / `report` CLI with a live step panel, JSON and JUnit
+output, OTel GenAI traces and an agentest audit kept separate from the app verdict.
+M10 (hardening) remains; see `PLAN.md` §6.
 
 ## Requirements
 
@@ -61,7 +62,9 @@ webtest-agent generate specs/example_login.yaml --dry-run  # review without writ
 webtest-agent run specs/example_login.yaml                 # execute approved cases
 webtest-agent run specs/example_login.yaml --no-generate   # require an existing cases file
 webtest-agent run specs/example_login.yaml --no-live       # plain summary for CI
-webtest-agent audit runs/<timestamp>                       # agentest audit of the traces (M9)
+webtest-agent run specs/example_login.yaml --no-audit      # skip the agent audit
+webtest-agent audit runs/<timestamp>                       # re-run the agentest audit
+webtest-agent audit runs/<timestamp> --strict              # exit 1 on any failing check
 webtest-agent report runs/<timestamp>                      # re-render JSON + JUnit
 ```
 
@@ -75,6 +78,12 @@ reviews cases first (pass `--no-generate` to make that an error instead). The ru
 exit code is `0` only when every case passed; a genuine `fail` or an infrastructure
 `error` exits `1`, while configuration and usage errors also exit non-zero. The live
 panel is skipped automatically when output is redirected, so CI logs stay readable.
+
+After the report is written, `run` calls agentest on the emitted traces to audit the
+testing agent itself. That verdict is stored separately in `results.json` under
+`audit` and printed under its own headline, so an app failure never hides an agent
+problem and vice versa. If agentest is not installed the app run still succeeds and
+prints that the audit was skipped; `audit` is the command to re-run it later.
 
 ## Run output
 
