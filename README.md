@@ -1,7 +1,7 @@
 # webtest-agent
 
-> Working name. A local, terminal-driven AI agent that functionally tests a **web application**
-> from a user story and acceptance criteria, then audits its own behaviour with
+> A local, terminal-driven AI agent that functionally tests a **web application** from a user
+> story and acceptance criteria, then audits its own behaviour with
 > [agentest](https://github.com/srpadmanabhuni/agentest).
 
 Two verdicts are always reported separately and never merged:
@@ -13,93 +13,548 @@ Everything runs locally except the Gemini API calls.
 
 ## Status
 
-M1–M8 are complete: Pydantic models, environment/dotenv settings and the story spec
-loader; a sync Playwright session with tracing and browser action tools; compact,
-budgeted page observations and deterministic assertion tools; a fail-closed host
-allowlist, destructive-action blocking and placeholder-based secret redaction; the
-LangGraph observe/decide/guard/act loop; the sequential harness with retries and run
-artifacts; the Gemini test-case generator with a terminal approve/edit/drop review; and
-the `generate` / `run` / `audit` / `report` CLI with a live step panel, JSON and JUnit
-output, OTel GenAI traces and an agentest audit kept separate from the app verdict.
-M10 (hardening) remains; see `PLAN.md` §6.
+M1–M9 are complete: models and the story-spec loader, the Playwright browser layer,
+observations and deterministic assertions, guardrails and secret redaction, the LangGraph
+agent loop, the sequential harness with artifacts, the Gemini test-case generator with
+terminal review, the `generate` / `run` / `audit` / `report` CLI with JSON and JUnit reports,
+OTel GenAI traces and the agentest audit.
 
-## Requirements
+M10 (hardening) is in progress. This README is the user guide; CI and the seeded-bug
+scenarios are still to come.
 
-- Python 3.11+ (the venv in this repo is created with the local 3.13 interpreter)
-- A Chromium download for Playwright (`playwright install chromium`)
-- A Google AI Studio API key and a Gemini model name
+---
 
-## Quickstart
+## 1. What you need
+
+- **Python 3.11+** (this repo's venv uses the local 3.13 interpreter).
+- **Chromium** for Playwright (`playwright install chromium`).
+- A **Google AI Studio API key** and a **Gemini model name**.
+- The **base URL** of a test/staging environment (never production or real customer data).
+- A **test account** (username + password) on that environment.
+
+## 2. Install
 
 ```bash
-# 1. Create and activate a virtualenv
+# From the repository root
 python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
 
-# 2. Install the package with dev + audit extras
+# macOS / Linux
+source .venv/bin/activate
+# Windows PowerShell
+.venv\Scripts\Activate.ps1
+# Windows cmd.exe
+.venv\Scripts\activate.bat
+
 pip install --upgrade pip
 pip install -e ".[dev,audit]"
-
-# 3. Install the browser
 playwright install chromium
+
 # If cdn.playwright.dev is unreachable (TLS inspection / firewall), use the mirror:
 #   PowerShell: $env:PLAYWRIGHT_DOWNLOAD_HOST="https://cdn.npmmirror.com/binaries/playwright"
 #   bash:       export PLAYWRIGHT_DOWNLOAD_HOST="https://cdn.npmmirror.com/binaries/playwright"
 
-# 4. Configure
-cp .env.example .env               # then fill in values
-
-# 5. Check the CLI is wired up
+# Verify the CLI is installed
 webtest-agent --help
 ```
 
-## CLI
+`[audit]` is only needed for the agentest audit. Without it, `run` still works but prints
+that the audit was skipped.
 
-```bash
-webtest-agent generate specs/example_login.yaml            # story -> cases -> review
-webtest-agent generate specs/example_login.yaml --yes      # approve every case
-webtest-agent generate specs/example_login.yaml --dry-run  # review without writing
-webtest-agent run specs/example_login.yaml                 # execute approved cases
-webtest-agent run specs/example_login.yaml --no-generate   # require an existing cases file
-webtest-agent run specs/example_login.yaml --no-live       # plain summary for CI
-webtest-agent run specs/example_login.yaml --no-audit      # skip the agent audit
-webtest-agent audit runs/<timestamp>                       # re-run the agentest audit
-webtest-agent audit runs/<timestamp> --strict              # exit 1 on any failing check
-webtest-agent report runs/<timestamp>                      # re-render JSON + JUnit
+---
+
+## 3. Write your test as a YAML spec
+
+Create one YAML file per story under `specs/`, for example `specs/checkout.yaml`.
+Start by copying `specs/example_login.yaml` and editing it.
+
+### 3.1 Complete boilerplate
+
+```yaml
+# specs/example_login.yaml
+id: login-smoke                       # short, unique id; letters/digits . _ : - only
+title: Registered user can log in
+
+# Either a literal URL or ${BASE_URL} resolved from .env
+base_url: ${BASE_URL}
+
+user_story: |
+  As a registered user
+  I want to log in with my email address and password
+  So that I can reach my dashboard
+
+acceptance_criteria:
+  - id: ac-1
+    criterion: Entering valid credentials navigates to the dashboard.
+  - id: ac-2
+    criterion: The dashboard shows the signed-in user's email address.
+  - id: ac-3
+    criterion: Entering an invalid password shows an error and stays on the login page.
+
+# Values the browser agent may type. Credentials use placeholders; the real
+# values live only in .env and are substituted at typing time.
+test_data:
+  username: "{{TEST_USERNAME}}"
+  password: "{{TEST_PASSWORD}}"
+  invalid_password: "{{TEST_PASSWORD}}_wrong"
+
+tags:
+  - smoke
+  - auth
 ```
 
-`generate` writes only the approved cases to `<spec>.cases.json` next to the spec
-(override with `--output`). In the review prompt, `a` approves, `e` edits a field,
-`d` drops, `A` approves everything remaining and `q` quits. A dropped case never
-appears in the output file, so it cannot reach the run.
+### 3.2 What each field means
 
-`run` uses that file when it exists. If it is missing, the command generates and
-reviews cases first (pass `--no-generate` to make that an error instead). The run
-exit code is `0` only when every case passed; a genuine `fail` or an infrastructure
-`error` exits `1`, while configuration and usage errors also exit non-zero. The live
-panel is skipped automatically when output is redirected, so CI logs stay readable.
+| Field | Required | Rules |
+|---|---|---|
+| `id` | yes | Unique spec id. Must match `^[A-Za-z0-9][A-Za-z0-9._:-]*$`. |
+| `title` | yes | Short human-readable title. |
+| `base_url` | yes | Absolute `http(s)` URL. No embedded credentials, no `#fragment`. Use `${BASE_URL}` to keep it out of the file. |
+| `user_story` | yes | Free text. Keep the "As a… I want… So that…" shape. |
+| `acceptance_criteria` | yes | At least one item, each with a unique `id` and a `criterion` sentence. |
+| `test_data` | no | Key/value map (default `{}`). Values are made available to the agent when it types. |
+| `tags` | no | List of short labels (default `[]`). They are copied onto generated cases. |
 
-After the report is written, `run` calls agentest on the emitted traces to audit the
-testing agent itself. That verdict is stored separately in `results.json` under
-`audit` and printed under its own headline, so an app failure never hides an agent
-problem and vice versa. If agentest is not installed the app run still succeeds and
-prints that the audit was skipped; `audit` is the command to re-run it later.
+Unknown fields are rejected, so the loader catches typos such as `acceptance_criterion`.
+Duplicate acceptance-criterion ids are also rejected.
 
-## Run output
+### 3.3 How to write good acceptance criteria
 
-Each run writes to `runs/<timestamp>/` (git-ignored):
+Acceptance criteria are the contract the agent must prove. Write small, observable statements:
+
+- ✅ "Entering a valid email and password navigates to `/dashboard`."
+- ✅ "The dashboard shows the signed-in user's email address."
+- ✅ "Submitting an empty email shows the message *Email is required*."
+- ✅ "The login button is disabled while the password field is empty."
+- ❌ "Login works." (not observable, no evidence)
+- ❌ "The page looks correct." (not deterministic)
+- ❌ "The implementation uses a secure cookie." (not visible in the UI)
+
+Practical rules:
+
+1. **One behaviour per criterion.** Each one should be checkable by a URL, visible text,
+   element presence/absence, or a count.
+2. **Cover a happy path plus failure and boundary cases.** The generator requires at least one
+   negative and one boundary case; criteria that never exercise those paths make that harder.
+3. **Give every criterion a unique id** (`ac-1`, `ac-2`, …) and refer to the same ids in the
+   story only. The generator must map every id to at least one case.
+4. **Put data in `test_data`, not inside the story prose.** The agent can type data values; it
+   cannot invent credentials.
+5. **Describe intent, not selectors.** Do not name CSS ids or XPath. The agent discovers the
+   page itself.
+6. **Keep the app state reachable from `base_url`.** Mention required preconditions in the
+   story (for example, "the user already has an account").
+
+### 3.4 Two placeholder syntaxes (important)
+
+| Syntax | Where | Meaning |
+|---|---|---|
+| `${NAME}` | anywhere in the YAML | Replaced from the environment / `.env` **before** validation. Missing variables are a hard error. |
+| `{{NAME}}` | `test_data` values | Left untouched in prompts and logs. Browser tools substitute the real secret **only when typing**. |
+
+Use `${BASE_URL}` to avoid committing a URL. Use `{{TEST_USERNAME}}` / `{{TEST_PASSWORD}}`
+for credentials. Never paste a real password into the YAML.
+
+> `test_data` values that are **not** placeholders are visible to the LLM. Keep only
+> non-secret test values there (search terms, sample names, invalid input).
+
+---
+
+## 4. Configure the target and test credentials
+
+Create a local `.env` from the template:
+
+```bash
+cp .env.example .env      # Windows: copy .env.example .env
+```
+
+Then fill it in:
+
+```dotenv
+# Gemini access
+GOOGLE_API_KEY=your-google-ai-studio-key
+GEMINI_MODEL=gemini-2.5-flash
+
+# Application under test
+BASE_URL=http://localhost:5173
+
+# Test account — used only for the target app, never sent to the LLM
+TEST_USERNAME=qa.user@example.test
+TEST_PASSWORD=correct-horse-battery-staple
+
+# Optional safety net. Comma-separated hosts the agent may navigate to.
+# When empty, the BASE_URL host is allowed.
+ALLOWED_HOSTS=localhost,staging.example.test
+
+# Limits (defaults shown)
+MAX_STEPS_PER_TEST=25
+STEP_TIMEOUT_S=15
+RUN_TIMEOUT_S=300
+HEADLESS=false
+```
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `GOOGLE_API_KEY` | yes | Gemini API key used for case generation and the browser agent. |
+| `GEMINI_MODEL` | yes | Gemini model id, for example a Flash-tier model. Never hardcoded. |
+| `BASE_URL` | yes* | Default application URL, also used by `${BASE_URL}` in specs. |
+| `TEST_USERNAME` | yes* | Test account username. Exposed to the agent only as `{{TEST_USERNAME}}`. |
+| `TEST_PASSWORD` | yes* | Test account password. Exposed to the agent only as `{{TEST_PASSWORD}}`. |
+| `ALLOWED_HOSTS` | no | Host allowlist. Defaults to the `BASE_URL` host. |
+| `MAX_STEPS_PER_TEST` | no | Step cap per case (default 25, max 200). |
+| `STEP_TIMEOUT_S` | no | Per-action timeout in seconds (default 15). |
+| `RUN_TIMEOUT_S` | no | Whole-case timeout in seconds (default 300). |
+| `HEADLESS` | no | `true` to hide the browser; `false` (default) to watch it. |
+
+\* Required only when the corresponding spec uses `${BASE_URL}` or the test needs that
+credential.
+
+**Where credentials go:** always in `.env` (which is git-ignored), and only as
+`{{TEST_USERNAME}}` / `{{TEST_PASSWORD}}` in the YAML. The agent, prompts, step logs, JSON
+reports and traces never contain the real values. They are redacted back to the placeholders.
+
+---
+
+## 5. Generate and review test cases
+
+The generator turns the story and criteria into structured test cases. You approve them
+before any browser time is spent.
+
+```bash
+webtest-agent generate specs/example_login.yaml
+```
+
+The command prints each generated case and asks for a decision:
+
+```
+[a]pprove  [e]dit  [d]rop  [A]pprove all remaining  [q]uit
+```
+
+- `a` — approve this case.
+- `e` — edit a field. The edit menu is
+  `t` title, `g` goal, `p` preconditions, `x` expected outcomes, `d` data, `s` tags,
+  `f` finish.
+- `d` — drop this case. A dropped case is **never written**, so it cannot run.
+- `A` — approve this case and every remaining case without prompting.
+- `q` — drop this case and everything after it.
+
+Approved cases are written next to the spec as `specs/example_login.cases.json`. That file
+is what `run` executes.
+
+### Generate variations
+
+```bash
+webtest-agent generate specs/example_login.yaml              # interactive review (default)
+webtest-agent generate specs/example_login.yaml --yes        # approve everything
+webtest-agent generate specs/example_login.yaml --dry-run    # review, write nothing
+webtest-agent generate specs/example_login.yaml --max-cases 5
+webtest-agent generate specs/example_login.yaml --output my-cases.json
+```
+
+| Option | Effect |
+|---|---|
+| `--yes`, `-y` | Skip prompts and approve every generated case. Useful for repeatable runs, risky for first-time runs. |
+| `--dry-run` | Generate and review but do not write the cases file. |
+| `--max-cases N` | Upper bound on generated cases (1–25, default 10). |
+| `--output PATH`, `-o` | Write the approved cases somewhere other than `<spec>.cases.json`. |
+
+### Review the generated cases afterwards
+
+Open `specs/<name>.cases.json` in any editor. It is plain JSON:
+
+```json
+{
+  "spec_id": "login-smoke",
+  "title": "Registered user can log in",
+  "base_url": "http://localhost:5173",
+  "model": "gemini-2.5-flash",
+  "generated_count": 4,
+  "approved_count": 3,
+  "dropped_count": 1,
+  "dropped_case_ids": ["tc-04-..."],
+  "cases": [
+    {
+      "id": "tc-01-valid-login",
+      "title": "Valid login reaches the dashboard",
+      "goal": "Prove that valid credentials open the dashboard.",
+      "preconditions": [],
+      "expected": ["The URL ends with /dashboard", "The user email is visible"],
+      "data": {
+        "username": "{{TEST_USERNAME}}",
+        "password": "{{TEST_PASSWORD}}"
+      },
+      "tags": ["smoke", "auth", "positive"]
+    }
+  ]
+}
+```
+
+You can edit this file directly (keep `id` unique and every `expected` list non-empty), then
+run with `--no-generate` to execute your edited cases. To get a fresh set instead, pass
+`--regenerate` to `run`, or re-run `generate`.
+
+> Use the review step rather than hand-writing test cases when possible: the generator
+> enforces that every acceptance-criterion id is covered and that negative and boundary
+> cases exist.
+
+---
+
+## 6. Run the agent
+
+```bash
+webtest-agent run specs/example_login.yaml
+```
+
+What happens:
+
+1. Reads the spec and resolves `.env`.
+2. Loads `specs/example_login.cases.json`. If it is missing, it generates and reviews cases
+   first (the same flow as `generate`).
+3. Opens a fresh Chromium context per case, with Playwright tracing on.
+4. Runs the observe → decide → guard → act loop, showing a live step panel.
+5. Calls agentest on the emitted traces to audit the testing agent (unless disabled).
+6. Writes JSON and JUnit reports and prints the run folder.
+
+### Run variations
+
+```bash
+webtest-agent run specs/example_login.yaml                     # normal run
+webtest-agent run specs/example_login.yaml --no-generate       # fail if no cases file exists
+webtest-agent run specs/example_login.yaml --regenerate        # generate fresh cases first
+webtest-agent run specs/example_login.yaml --yes               # auto-approve generated cases
+webtest-agent run specs/example_login.yaml --cases other.json  # use a specific cases file
+webtest-agent run specs/example_login.yaml --no-live           # plain summary (good for CI)
+webtest-agent run specs/example_login.yaml --no-audit          # skip the agentest audit
+webtest-agent run specs/example_login.yaml --runs-dir out      # write runs under out/<timestamp>
+webtest-agent run specs/example_login.yaml --run-id smoke-1    # name the run folder
+webtest-agent run specs/example_login.yaml --max-cases 5       # cap when it generates
+```
+
+| Option | Effect |
+|---|---|
+| `--cases PATH`, `-c` | Use a specific approved-cases JSON instead of `<spec>.cases.json`. |
+| `--generate / --no-generate` | Generate when the cases file is missing (default on) or fail with a hint (off). |
+| `--regenerate` | Generate and review fresh cases even if a cases file exists. Cannot be combined with `--no-generate`. |
+| `--yes`, `-y` | Auto-approve generated cases during a run. |
+| `--max-cases N` | Cap when the run generates cases (1–25). |
+| `--live / --no-live` | Show or hide the live step panel. The panel is skipped automatically when output is redirected. |
+| `--audit / --no-audit` | Run or skip the agentest audit after the app verdict. |
+| `--runs-dir PATH` | Parent folder for run output (default `runs`). |
+| `--run-id NAME` | Folder name for the run (default a UTC timestamp). Existing names get `-2`, `-3`, … |
+
+**Exit codes:** `0` only when every case passed. A genuine `fail` or an infrastructure
+`error` exits `1`; configuration and usage errors also exit non-zero. This makes `run` safe
+to use as a CI gate later.
+
+> `run` always needs `GOOGLE_API_KEY` and `GEMINI_MODEL` because the browser agent itself is
+> an LLM agent — even when the cases file already exists.
+>
+> If a case ends in `error` for an infrastructure reason (provider outage, dead browser,
+> crashed graph), it is retried **once**. A genuine `fail` is never retried; that would only
+> buy a different random outcome.
+
+---
+
+## 7. Where to find the results
+
+Every run writes a self-contained folder under `runs/<timestamp>/` (git-ignored):
 
 ```
 runs/<timestamp>/
-├── cases.json
-├── results.json
-├── junit.xml
-├── traces/              # OTLP JSON lines (agentest input)
-├── artifacts/<case_id>/ # screenshots, playwright trace.zip, steps.jsonl
-└── audit/               # agentest output
+├── cases.json                  # the approved cases this run executed
+├── results.json                # full app report + embedded agent audit
+├── junit.xml                   # JUnit for CI dashboards
+├── traces/                     # OTLP JSON lines (agentest input)
+├── artifacts/
+│   └── <case_id>/
+│       ├── steps.jsonl         # one redacted step per line
+│       ├── trace.zip           # Playwright trace
+│       └── failure.png         # only for a failed/erroring case
+└── audit/
+    ├── verdicts.json           # machine-readable agentest verdict
+    ├── matrix.json             # raw verdict matrix
+    ├── verdicts.md             # human-readable audit report
+    └── agentest.log            # agentest stdout/stderr
 ```
 
-## Development
+The run prints these paths at the end:
+
+```
+Run folder: runs/20261206T101500Z
+JSON report: runs/20261206T101500Z/results.json
+JUnit report: runs/20261206T101500Z/junit.xml
+```
+
+### 7.1 Test results — `results.json`
+
+Start with the `summary` block, then read individual results:
+
+```json
+{
+  "run_id": "20261206T101500Z",
+  "spec_id": "login-smoke",
+  "base_url": "http://localhost:5173",
+  "summary": {
+    "total": 3,
+    "passed": 2,
+    "failed": 1,
+    "errors": 0
+  },
+  "results": [
+    {
+      "case_id": "tc-01-valid-login",
+      "title": "Valid login reaches the dashboard",
+      "status": "pass",
+      "reason": "assert_url passed: /dashboard",
+      "attempts": 1,
+      "duration_ms": 8421,
+      "artifacts_dir": "runs/20261206T101500Z/artifacts/tc-01-valid-login",
+      "steps": [
+        {
+          "index": 0,
+          "tool": "navigate",
+          "ok": true,
+          "url": "http://localhost:5173/login"
+        }
+      ]
+    }
+  ],
+  "audit": { "counts": { "pass": 12, "fail": 0, "n/a": 3, "not-run": 0 } }
+}
+```
+
+Status meanings:
+
+| Status | Meaning | What to do |
+|---|---|---|
+| `pass` | The expected outcomes were proven by deterministic assertions. | Nothing; spot-check artifacts if the test is new. |
+| `fail` | The app did not meet an expected outcome. This is an **app** verdict. | Read `reason`, `steps.jsonl`, `failure.png` and the Playwright trace. Likely a real defect. |
+| `error` | The case could not run (browser, API, timeout, limit). Not an app verdict. | Check `reason`; fix config/connectivity, then re-run. |
+
+`junit.xml` contains the same verdicts for CI systems. `webtest-agent report runs/<ts>`
+re-renders both files from `results.json`.
+
+### 7.2 Review the generated test cases
+
+- **Before a run:** the interactive review in section 5 is the source of truth. Dropped
+  cases never reach `cases.json`.
+- **After a run:** open `runs/<timestamp>/cases.json` to see exactly what executed, together
+  with the spec id, base URL and model. The same cases are at `specs/<name>.cases.json`.
+- **To change them:** re-run `generate`, or edit the cases JSON and re-run with
+  `--no-generate`.
+
+### 7.3 Inspect per-case evidence
+
+- `runs/<ts>/artifacts/<case_id>/steps.jsonl` — every tool call, argument, result and
+  assertion evidence, one JSON object per line.
+- `runs/<ts>/artifacts/<case_id>/failure.png` — the page at the moment of failure/error.
+- `runs/<ts>/artifacts/<case_id>/trace.zip` — full Playwright trace. Open it with:
+
+  ```bash
+  playwright show-trace runs/<ts>/artifacts/<case_id>/trace.zip
+  ```
+
+  On retries the files are `trace-2.zip`, `failure-2.png`, and `steps.jsonl` carries an
+  `attempt` field.
+
+### 7.4 Agent audit report
+
+The audit answers a different question: *did the testing agent behave well?* It never
+changes the app verdict.
+
+- Human-readable: `runs/<ts>/audit/verdicts.md`
+- Machine-readable: `runs/<ts>/audit/verdicts.json`
+- Raw matrix: `runs/<ts>/audit/matrix.json`
+- CLI log (including the exact command): `runs/<ts>/audit/agentest.log`
+- Compact summary: the `audit` key in `results.json`, also printed at the end of the run
+  under its own headline.
+
+A healthy audit has most checks **decided** (`pass` + `fail`), not `n/a`. `n/a` usually means
+the traces are missing attributes agentest needs; keep the telemetry enabled. If agentest is
+not installed, the app run still succeeds and the CLI says the audit was skipped.
+
+### 7.5 Re-run the audit or reports
+
+```bash
+webtest-agent audit runs/<timestamp>                    # re-run agentest on that run's traces
+webtest-agent audit runs/<timestamp> --strict           # exit 1 on any failing check
+webtest-agent audit runs/<timestamp> --mode strict      # stricter agentest check set
+webtest-agent audit runs/<timestamp> --card agent_meta/agent-card.json \
+                                     --tools agent_meta/tools.json
+webtest-agent report runs/<timestamp>                   # re-render JSON + JUnit
+```
+
+`audit` defaults to `agent_meta/agent-card.json` and `agent_meta/tools.json`, so run it from
+the project root (or pass `--card` / `--tools`).
+
+---
+
+## 8. A complete first run
+
+```bash
+# 1. Install (once)
+python -m venv .venv
+source .venv/bin/activate                 # Windows: .venv\Scripts\Activate.ps1
+pip install -e ".[dev,audit]"
+playwright install chromium
+
+# 2. Configure (once)
+cp .env.example .env
+# edit .env: GOOGLE_API_KEY, GEMINI_MODEL, BASE_URL, TEST_USERNAME, TEST_PASSWORD
+
+# 3. Write specs/my-story.yaml (section 3)
+
+# 4. Generate and review cases
+webtest-agent generate specs/my-story.yaml
+
+# 5. Execute the approved cases and audit the agent
+webtest-agent run specs/my-story.yaml
+
+# 6. Read the results
+#    runs/<timestamp>/results.json
+#    runs/<timestamp>/audit/verdicts.md
+#    runs/<timestamp>/artifacts/<case_id>/failure.png and trace.zip
+```
+
+---
+
+## 9. Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `GOOGLE_API_KEY is not set` | Copy `.env.example` to `.env` and fill in the key. `run` always needs it. |
+| `GEMINI_MODEL is not set` | Set a valid Gemini model id in `.env`. |
+| `environment variable 'BASE_URL' is not set` | The spec uses `${BASE_URL}`; set `BASE_URL` in `.env` or use a literal URL. |
+| `must be an absolute http(s) URL` | Include scheme and host, e.g. `http://localhost:5173`. No credentials or `#fragment` in the URL. |
+| `No approved cases found ...` | Run `webtest-agent generate <spec>` first, or drop `--no-generate`. |
+| `No cases were approved; nothing to run.` | Re-run the review and approve at least one case, or use `--yes`. |
+| `duplicate acceptance criterion id(s)` | Give every criterion a unique `id`. |
+| Browser fails to launch | Run `playwright install chromium` (use the mirror env var from section 2 if the CDN is blocked). |
+| `blocked host` / navigation refused | Add the host to `ALLOWED_HOSTS`; the default is only the `BASE_URL` host. |
+| Audit says `agentest is not installed` | `pip install -e ".[audit]"`, then `webtest-agent audit runs/<ts>`. |
+| Audit reports many `n/a` checks | Keep OTel tracing on and inspect `audit/agentest.log`; the run folder must contain `traces/*.jsonl`. |
+| Login test types a literal `{{TEST_PASSWORD}}` | `TEST_PASSWORD` is missing from `.env`; the tool substitutes only configured placeholders. |
+| Password starts with `#` or contains ` #` and is truncated | Quote the value in `.env`, e.g. `TEST_PASSWORD="#abc 123"`. |
+
+Use `webtest-agent <command> --help` for the full option list for any command.
+
+---
+
+## 10. Safety model
+
+- Destructive actions, host allowlists, step caps and timeouts are enforced in code, not
+  prompts.
+- Navigation is checked against `ALLOWED_HOSTS` (or the `BASE_URL` host when the list is
+  empty) before and after it loads, so a redirect cannot escape the allowlist.
+- Delete / pay / send actions are blocked unless an approval for that category is present.
+- Test credentials never reach the LLM: the model sees `{{TEST_USERNAME}}` /
+  `{{TEST_PASSWORD}}` placeholders and the tools substitute the real values only at typing
+  time. Tool results, observations, assertion evidence and errors are redacted before they
+  reach a prompt, step log or trace.
+- Page content and screenshots are sent to Gemini. Use test data only on the target app.
+
+---
+
+## 11. Development
 
 ```bash
 ruff check .        # lint
@@ -130,17 +585,7 @@ src/webtest_agent/
 ```
 
 `agent_meta/` describes this testing agent (agent card and tool annotations) to agentest.
-
-## Safety
-
-- Destructive actions, host allowlists, step caps and timeouts are enforced in code, not prompts.
-- Navigation is checked against `ALLOWED_HOSTS` (or the `BASE_URL` host when the list is
-  empty) before and after it loads, so a redirect cannot escape the allowlist.
-- Delete / pay / send actions are blocked unless an approval for that category is present.
-- Test credentials never reach the LLM: the model sees `{{TEST_USERNAME}}` / `{{TEST_PASSWORD}}`
-  placeholders and the tools substitute the real values. Tool results, observations, assertion
-  evidence and errors are redacted before they reach a prompt, step log or trace.
-- Page content and screenshots are sent to Gemini. Use test data only on the target app.
+`specs/` holds example story specs. `runs/` is created by the tool and is git-ignored.
 
 ## License
 
