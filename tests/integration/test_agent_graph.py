@@ -9,6 +9,7 @@ and a clean stop on a limit or provider failure.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -28,6 +29,7 @@ from webtest_agent.safety.redact import (
     PLACEHOLDER_USERNAME,
     SecretRedactor,
 )
+from webtest_agent.telemetry.otel import TelemetryRecorder
 
 pytestmark = pytest.mark.integration
 
@@ -96,6 +98,16 @@ def guardrails_for(fixture_base_url: str) -> Guardrails:
     return Guardrails(
         [urlsplit(fixture_base_url).netloc],
         redactor=REDACTOR,
+    )
+
+
+def single_outcome_case(case_id: str, expected: str) -> CaseModel:
+    """A one-outcome case for tests that focus on the loop, not the evidence rule."""
+    return CaseModel(
+        id=case_id,
+        title="Loop guard",
+        goal="Check one observable outcome.",
+        expected=[expected],
     )
 
 
@@ -233,6 +245,138 @@ def test_provider_failure_is_reported_as_an_error(
     assert result.status is Status.ERROR
     assert "model call failed" in result.reason
     assert result.steps == ()
+    # A permanent failure is not retried: one attempt, one infrastructure error.
+    assert len(model.messages) == 1
+
+
+def test_transient_provider_error_is_retried_and_the_case_continues(
+    browser_session: BrowserSession, fixture_base_url: str, tmp_path: Path
+) -> None:
+    case = single_outcome_case("retry-1", "The login page is shown.")
+    model = ScriptedModel([])
+    model.responses = [
+        RuntimeError("503 UNAVAILABLE: the model is experiencing high demand"),
+        model.call("navigate", url="/login.html"),
+        model.call("assert_url", expected="login.html", outcome=1),
+        model.call("finish", verdict="pass", reason="The login page is shown."),
+    ]
+    telemetry = TelemetryRecorder(tmp_path).case(case_id=case.id, input_text=case.title)
+
+    result = run_test_case(
+        case,
+        session=browser_session,
+        model=model,
+        guardrails=guardrails_for(fixture_base_url),
+        telemetry=telemetry,
+        model_retry_backoff_s=0,
+    )
+
+    assert result.status is Status.PASS
+    assert [step.tool for step in result.steps] == ["navigate", "assert_url", "finish"]
+    # One retried call plus the three steps that followed it.
+    assert len(model.messages) == 4
+    chats = [span for span in telemetry.spans if span["name"] == "chat"]
+    assert len(chats) == 4
+    assert chats[0]["status"]["code"] == 2
+
+
+def test_retries_are_bounded_before_the_step_is_reported_as_an_error(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    model = ScriptedModel(
+        [RuntimeError("503 UNAVAILABLE") for _ in range(3)]
+    )
+
+    result = run_test_case(
+        LOGIN_CASE,
+        session=browser_session,
+        model=model,
+        guardrails=guardrails_for(fixture_base_url),
+        model_retry_backoff_s=0,
+    )
+
+    assert result.status is Status.ERROR
+    assert "model call failed" in result.reason
+    assert result.steps == ()
+    assert len(model.messages) == 3
+
+
+def test_repeated_identical_click_is_refused(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    case = single_outcome_case("repeat-1", "The login page is shown.")
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("navigate", url="/login.html"),
+        model.call("click", selector="#login"),
+        model.call("click", selector="#login"),
+        model.call("assert_url", expected="login.html", outcome=1),
+        model.call("finish", verdict="pass", reason="The login page is shown."),
+    ]
+
+    result = run_test_case(
+        case,
+        session=browser_session,
+        model=model,
+        guardrails=guardrails_for(fixture_base_url),
+    )
+
+    assert result.status is Status.PASS
+    clicks = [step for step in result.steps if step.tool == "click"]
+    assert [step.ok for step in clicks] == [True, False]
+    assert "refused" in (clicks[1].error or "")
+    assert "identical click" in (clicks[1].error or "")
+
+
+def test_different_actions_with_the_same_tool_are_not_refused(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    case = single_outcome_case("repeat-2", "The login form is shown.")
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("navigate", url="/index.html"),
+        model.call("click", selector="#login-link"),
+        model.call("click", selector="#login"),
+        model.call("assert_url", expected="login.html", outcome=1),
+        model.call("finish", verdict="pass", reason="The login form is shown."),
+    ]
+
+    result = run_test_case(
+        case,
+        session=browser_session,
+        model=model,
+        guardrails=guardrails_for(fixture_base_url),
+    )
+
+    assert result.status is Status.PASS
+    clicks = [step for step in result.steps if step.tool == "click"]
+    assert len(clicks) == 2
+    assert all(step.ok for step in clicks)
+
+
+def test_repeated_navigation_is_refused(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    case = single_outcome_case("repeat-3", "The login page is shown.")
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("navigate", url="/login.html"),
+        model.call("navigate", url="/login.html"),
+        model.call("assert_url", expected="login.html", outcome=1),
+        model.call("finish", verdict="pass", reason="The login page is shown."),
+    ]
+
+    result = run_test_case(
+        case,
+        session=browser_session,
+        model=model,
+        guardrails=guardrails_for(fixture_base_url),
+    )
+
+    assert result.status is Status.PASS
+    navigations = [step for step in result.steps if step.tool == "navigate"]
+    assert [step.ok for step in navigations] == [True, False]
+    assert "refused" in (navigations[1].error or "")
 
 
 def test_start_path_is_opened_before_the_first_observation(

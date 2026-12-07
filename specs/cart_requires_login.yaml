@@ -1,0 +1,37 @@
+# specs/cart_requires_login.yaml
+id: cart-requires-login
+title: Logged-out user adding to cart is redirected to login
+base_url: ${BASE_URL}
+start_path: ${BASE_URL}/       
+
+user_story: |
+  As a visitor who is not signed in
+  I want to be sent to the login screen when I try to add an item to the cart
+  So that only authenticated users can build a cart
+
+preconditions:
+  - No user is signed in (fresh browser session, no cookies)
+  - At least one product is listed and in stock
+  - Cart is empty
+
+acceptance_criteria:
+  - id: ac-1
+    criterion: Clicking "Add to cart" on a product while logged out redirects to the login page.
+    expect:
+      url_path: ${BASE_URL}/login               
+  - id: ac-2
+    criterion: The login form is shown after the redirect.
+    expect:
+      text_visible: "Login to your account"        
+
+test_data:
+  product_name: "360-degree car camera"  
+
+hints:
+  known_routes:
+    products: ${BASE_URL}/
+    login: ${BASE_URL}/login
+  out_of_scope:
+    - signing in, registering, checkout, search, filters
+
+tags: [smoke, cart, auth]

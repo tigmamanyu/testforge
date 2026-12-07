@@ -56,6 +56,16 @@ def test_system_prompt_requires_assertions_to_be_tagged_to_an_outcome() -> None:
     assert "without an outcome cannot count toward a pass" in SYSTEM_PROMPT
 
 
+def test_system_prompt_explains_how_to_write_selectors() -> None:
+    assert 'role=textbox[name="Email"]' in SYSTEM_PROMPT
+    assert "is a description, not a selector" in SYSTEM_PROMPT
+
+
+def test_system_prompt_forbids_replaying_an_identical_page_action() -> None:
+    assert "Never replay a page action that already succeeded" in SYSTEM_PROMPT
+    assert "press_key" in SYSTEM_PROMPT
+
+
 def test_system_prompt_can_be_redacted() -> None:
     redactor = SecretRedactor({"{{TEST_PASSWORD}}": "hunter2"})
 

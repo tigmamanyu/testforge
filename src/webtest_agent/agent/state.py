@@ -13,6 +13,7 @@ least one passing assertion tagged with its number.
 
 from __future__ import annotations
 
+import json
 import operator
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -29,6 +30,23 @@ class ToolCall:
     name: str
     arguments: dict[str, Any]
     call_id: str | None = None
+
+
+def action_signature(call: ToolCall) -> str:
+    """Return a stable key for one page action, ignoring its transport id.
+
+    The signature answers "is this the same action as before?" for the repeat
+    guard: two calls with the same tool and the same arguments collapse to one
+    key regardless of argument order or ``call_id``.
+    """
+    arguments = json.dumps(
+        call.arguments,
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+        separators=(",", ":"),
+    )
+    return f"{call.name}:{arguments}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,9 +88,14 @@ class AgentResult:
 class AgentState(TypedDict, total=False):
     """State passed between graph nodes.
 
-    ``history``, ``evidence`` and ``steps`` are append-only channels: each node
-    returns only the new entry and LangGraph concatenates it. Everything else
-    is a scalar that the latest node wins.
+    ``history``, ``evidence``, ``steps`` and ``executed_actions`` are
+    append-only channels: each node returns only the new entry and LangGraph
+    concatenates it. Everything else is a scalar that the latest node wins.
+
+    ``executed_actions`` holds the :func:`action_signature` of every
+    non-idempotent page action that actually ran. The guard consults it so an
+    identical ``navigate``/``click``/``press_key`` cannot be replayed within one
+    test case.
     """
 
     case_id: str
@@ -84,6 +107,7 @@ class AgentState(TypedDict, total=False):
     history: Annotated[list[StepNote], operator.add]
     evidence: Annotated[list[Evidence], operator.add]
     steps: Annotated[list[StepResult], operator.add]
+    executed_actions: Annotated[list[str], operator.add]
     finish_rejections: int
     done: bool
     status: TestStatus | None

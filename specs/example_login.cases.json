@@ -1,0 +1,78 @@
+{
+  "spec_id": "login-smoke",
+  "title": "Registered user can log in",
+  "base_url": "http://192.168.0.135:8080",
+  "model": "gemini-3.5-flash-lite",
+  "generated_count": 3,
+  "approved_count": 3,
+  "dropped_count": 0,
+  "dropped_case_ids": [],
+  "edited_case_ids": [],
+  "cases": [
+    {
+      "id": "tc-01-successful-login-with-valid-credentials",
+      "title": "Successful login with valid credentials",
+      "goal": "Verify that entering valid credentials takes the user to the home page.",
+      "preconditions": [
+        "User is on the login page"
+      ],
+      "expected": [
+        "URL is http://192.168.0.135:8080/"
+      ],
+      "data": {
+        "username": "{{TEST_USERNAME}}",
+        "password": "{{TEST_PASSWORD}}",
+        "invalid_password": "not-the-password-1!"
+      },
+      "tags": [
+        "smoke",
+        "auth",
+        "positive"
+      ]
+    },
+    {
+      "id": "tc-02-unsuccessful-login-with-invalid-password",
+      "title": "Unsuccessful login with invalid password",
+      "goal": "Verify that entering an incorrect password shows an error message and stays on the login page.",
+      "preconditions": [
+        "User is on the login page"
+      ],
+      "expected": [
+        "URL is http://192.168.0.135:8080/login",
+        "Text 'Invalid email or password' is visible"
+      ],
+      "data": {
+        "username": "{{TEST_USERNAME}}",
+        "password": "{{TEST_PASSWORD}}",
+        "invalid_password": "not-the-password-1!"
+      },
+      "tags": [
+        "smoke",
+        "auth",
+        "negative"
+      ]
+    },
+    {
+      "id": "tc-03-login-with-empty-credentials",
+      "title": "Login with empty credentials",
+      "goal": "Verify that attempting to log in with empty input fields displays a validation error or keeps the user on the login page.",
+      "preconditions": [
+        "User is on the login page"
+      ],
+      "expected": [
+        "URL is http://192.168.0.135:8080/login",
+        "Text 'Invalid email or password' is visible"
+      ],
+      "data": {
+        "username": "{{TEST_USERNAME}}",
+        "password": "{{TEST_PASSWORD}}",
+        "invalid_password": "not-the-password-1!"
+      },
+      "tags": [
+        "smoke",
+        "auth",
+        "boundary"
+      ]
+    }
+  ]
+}

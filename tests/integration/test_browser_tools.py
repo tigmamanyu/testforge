@@ -72,6 +72,23 @@ def test_fill_select_and_submit_the_login_form(tools: BrowserTools) -> None:
     assert tools.session.page.text_content("#role-line") == "Role: admin"
 
 
+def test_actions_accept_aria_snapshot_selectors(tools: BrowserTools) -> None:
+    """A selector copied from the ARIA snapshot must work, not fail to parse."""
+    tools.navigate("/login.html")
+
+    assert tools.fill('textbox "Username"', "alice").ok is True
+    assert tools.fill('textbox "Password"', "correct horse").ok is True
+    assert tools.wait_for('combobox "Role"').ok is True
+    assert tools.select('combobox "Role"', "admin").ok is True
+
+    result = tools.click('button "Sign in"')
+
+    assert result.ok is True
+    assert result.error is None
+    assert result.url is not None and "username=alice" in result.url
+    assert tools.session.page.text_content("#welcome") == "Welcome, alice"
+
+
 def test_press_key_submits_the_focused_form(tools: BrowserTools) -> None:
     tools.navigate("/login.html")
     tools.fill("#username", "bob")

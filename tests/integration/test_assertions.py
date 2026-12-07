@@ -28,6 +28,21 @@ def test_assert_url_contains_equals_and_regex(browser_session: BrowserSession) -
     assert "does not match" in failed.evidence
 
 
+def test_assertions_accept_aria_snapshot_selectors(browser_session: BrowserSession) -> None:
+    """Selectors copied from the ARIA snapshot must work, not fail to parse."""
+    tools = BrowserTools(browser_session)
+    assertions = Assertions(browser_session)
+    tools.navigate("/login.html")
+
+    visible = assertions.assert_visible('heading "Log in"')
+
+    assert visible.passed is True
+    assert visible.error is None
+    assert assertions.assert_text('button "Sign in"', "Sign in").passed is True
+    alert = 'alert "Username and password are required."'
+    assert assertions.assert_not_visible(alert).passed is True
+
+
 def test_assert_url_rejects_bad_patterns(browser_session: BrowserSession) -> None:
     assertions = Assertions(browser_session)
 

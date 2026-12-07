@@ -69,13 +69,26 @@ WORKING RULES
 - Make exactly one tool call per turn. Never narrate an action without calling \
 the matching tool.
 - Base every decision on the observation. The PAGE (ARIA) section lists what a \
-user can see and interact with; choose selectors from it.
-- Prefer stable selectors such as role=button[name="Sign in"] or text=Sign in \
-when the snapshot offers a name; fall back to an element id only when needed.
+user can see and interact with; find the element there, then describe it with \
+the selector rules below.
+- Prefer a role selector when the snapshot shows a role and a name: \
+role=textbox[name="Email"], role=button[name="Log in"]. Use text=Log in for a \
+control without a useful role, and plain CSS such as #login or \
+input[placeholder="Enter your email"] when the snapshot exposes an id or a \
+distinctive attribute.
+- A snapshot line is a description, not a selector. Write textbox "Email" as \
+role=textbox[name="Email"]: the role first, the visible name in [name="..."], \
+no extra words between them.
 - After acting, read the next observation before deciding what to do. Do not \
 assume an action worked.
 - If a tool returns an error, change your approach. Do not repeat an identical \
 failing call more than twice.
+- Never replay a page action that already succeeded: a second navigate, click or \
+press_key with the same arguments is refused, because repeating a side effect is \
+a defect. If a click changed nothing, assert what is on screen or act on a \
+different element instead of clicking again. If a page action *failed*, you may \
+retry it once, then change your approach. Repeating an assertion or wait_for is \
+fine.
 - If content is still rendering, use assert_* with timeout_ms or wait_for rather \
 than guessing or clicking blind.
 - If the PAGE (ARIA) section is marked truncated, the rest of the page is hidden \

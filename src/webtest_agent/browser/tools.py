@@ -19,6 +19,7 @@ from typing import Any, Literal
 
 from playwright.sync_api import Error as PlaywrightError
 
+from webtest_agent.browser.selectors import to_locator
 from webtest_agent.browser.session import BrowserSession, short_error
 from webtest_agent.safety.guardrails import Guardrails, GuardrailViolation
 from webtest_agent.safety.redact import SecretRedactor
@@ -148,7 +149,7 @@ class BrowserTools:
         still sees the selector.
         """
         try:
-            locator = self.session.page.locator(selector)
+            locator = to_locator(self.session.page, selector)
             if locator.count() == 0:
                 return ""
             element = locator.first
@@ -199,7 +200,7 @@ class BrowserTools:
         page = self.session.page
 
         def action() -> dict[str, Any]:
-            page.click(selector)
+            to_locator(page, selector).first.click()
             return {"title": page.title()}
 
         return self._enforce_final_url(self._execute(action))
@@ -220,7 +221,7 @@ class BrowserTools:
         page = self.session.page
 
         def action() -> dict[str, Any]:
-            page.fill(selector, resolved)
+            to_locator(page, selector).first.fill(resolved)
             # The value is intentionally not returned; it may be a secret.
             return {}
 
@@ -242,7 +243,7 @@ class BrowserTools:
         page = self.session.page
 
         def action() -> dict[str, Any]:
-            selected = page.select_option(selector, value=resolved)
+            selected = to_locator(page, selector).first.select_option(value=resolved)
             return {"selected": selected}
 
         return self._scrub(self._execute(action))
@@ -260,7 +261,7 @@ class BrowserTools:
             if selector is None:
                 page.keyboard.press(key)
             else:
-                page.press(selector, key)
+                to_locator(page, selector).first.press(key)
             return {"title": page.title()}
 
         return self._enforce_final_url(self._execute(action))
@@ -272,11 +273,15 @@ class BrowserTools:
         state: WaitState = "visible",
         timeout_ms: int | None = None,
     ) -> ToolResult:
-        """Wait until ``selector`` reaches ``state`` within the timeout."""
+        """Wait until ``selector`` reaches ``state`` within the timeout.
+
+        ARIA snapshot syntax is accepted here too, so waiting for
+        ``textbox "Email"`` works the same as waiting for ``#email``.
+        """
         page = self.session.page
 
         def action() -> dict[str, Any]:
-            page.wait_for_selector(selector, state=state, timeout=timeout_ms)
+            to_locator(page, selector).first.wait_for(state=state, timeout=timeout_ms)
             return {}
 
         return self._scrub(self._execute(action))

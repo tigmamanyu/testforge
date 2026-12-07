@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from playwright.sync_api import Error as PlaywrightError
 
 from webtest_agent.browser.observe import truncate_text
+from webtest_agent.browser.selectors import to_locator
 from webtest_agent.browser.session import BrowserSession, short_error
 
 if TYPE_CHECKING:
@@ -110,7 +111,7 @@ class Assertions:
 
         def check() -> tuple[bool, str, str | None]:
             try:
-                locator = self.session.page.locator(selector)
+                locator = to_locator(self.session.page, selector)
                 count = locator.count()
                 if count == 0:
                     return False, self._clip(f"no element matches {selector!r}"), None
@@ -139,7 +140,7 @@ class Assertions:
 
         def check() -> tuple[bool, str, str | None]:
             try:
-                locator = self.session.page.locator(selector)
+                locator = to_locator(self.session.page, selector)
                 count = locator.count()
                 if count == 0:
                     return True, self._clip(f"no element matches {selector!r}"), None
@@ -175,7 +176,7 @@ class Assertions:
 
         def check() -> tuple[bool, str, str | None]:
             try:
-                locator = self.session.page.locator(selector)
+                locator = to_locator(self.session.page, selector)
                 if locator.count() == 0:
                     return False, self._clip(f"no element matches {selector!r}"), None
                 actual = " ".join(locator.first.inner_text().split())
@@ -206,7 +207,7 @@ class Assertions:
 
         def check() -> tuple[bool, str, str | None]:
             try:
-                actual = self.session.page.locator(selector).count()
+                actual = to_locator(self.session.page, selector).count()
             except PlaywrightError as error:
                 return False, self._clip(f"could not count {selector!r}"), short_error(error)
             passed = actual == expected

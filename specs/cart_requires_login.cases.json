@@ -1,0 +1,79 @@
+{
+  "spec_id": "cart-requires-login",
+  "title": "Logged-out user adding to cart is redirected to login",
+  "base_url": "http://192.168.0.135:8080",
+  "model": "gemini-3.5-flash-lite",
+  "generated_count": 3,
+  "approved_count": 3,
+  "dropped_count": 0,
+  "dropped_case_ids": [],
+  "edited_case_ids": [],
+  "cases": [
+    {
+      "id": "tc-01-logged-out-user-is-redirected-to-login-w",
+      "title": "Logged-out user is redirected to login when adding product to cart",
+      "goal": "Verify that clicking add to cart while logged out redirects the user to the login page and shows the login form.",
+      "preconditions": [
+        "User is not logged in",
+        "Cart is empty"
+      ],
+      "expected": [
+        "URL is http://192.168.0.135:8080/login",
+        "Text 'Login to your account' is visible"
+      ],
+      "data": {
+        "product_name": "360-degree car camera"
+      },
+      "tags": [
+        "smoke",
+        "cart",
+        "auth",
+        "positive"
+      ]
+    },
+    {
+      "id": "tc-02-attempting-to-add-product-via-direct-act",
+      "title": "Attempting to add product via direct action without login session fails cart update",
+      "goal": "Verify that bypassing UI clicks and making an unauthorized cart addition attempt does not add items and directs to login.",
+      "preconditions": [
+        "User is not logged in"
+      ],
+      "expected": [
+        "URL is http://192.168.0.135:8080/login",
+        "Text 'Login to your account' is visible"
+      ],
+      "data": {
+        "product_name": "360-degree car camera"
+      },
+      "tags": [
+        "smoke",
+        "cart",
+        "auth",
+        "negative",
+        "security"
+      ]
+    },
+    {
+      "id": "tc-03-add-to-cart-behavior-when-product-select",
+      "title": "Add to cart behavior when product selection is edge or minimum valid state",
+      "goal": "Verify that clicking add to cart on the first minimum available product catalog item correctly enforces the login redirect for logged out users.",
+      "preconditions": [
+        "User is not logged in",
+        "At least one product is present"
+      ],
+      "expected": [
+        "URL is http://192.168.0.135:8080/login",
+        "Text 'Login to your account' is visible"
+      ],
+      "data": {
+        "product_name": "360-degree car camera"
+      },
+      "tags": [
+        "smoke",
+        "cart",
+        "auth",
+        "boundary"
+      ]
+    }
+  ]
+}

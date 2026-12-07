@@ -12,6 +12,11 @@ The model is injected, which keeps the graph testable without an API key: a
 test passes a scripted object with ``bind_tools`` and ``invoke`` that returns
 ``langchain_core`` messages. :func:`run_test_case` is the public entry point used
 by the harness.
+
+Two guards keep the loop honest between the model and the page: an identical
+non-idempotent action (``navigate``/``click``/``press_key``) is refused after it
+has run once, and a transient provider failure (503/429/timeout) is retried a
+few times before the step is reported as an infrastructure error.
 """
 
 from __future__ import annotations
@@ -39,11 +44,13 @@ from webtest_agent.agent.prompts import (
     build_step_prompt,
     build_system_prompt,
 )
+from webtest_agent.agent.retry import is_transient_model_error
 from webtest_agent.agent.state import (
     AgentResult,
     AgentState,
     Evidence,
     ToolCall,
+    action_signature,
     missing_outcomes,
 )
 from webtest_agent.browser.assertions import AssertionResult, Assertions
@@ -84,6 +91,20 @@ _OUTCOME_DESCRIPTION: Final = (
     "1-based number of the expected outcome this assertion proves. A pass needs "
     "at least one passing assertion tagged with each expected outcome number."
 )
+
+# Page actions that are not idempotent: replaying one with identical arguments
+# repeats a real side effect, which the standards audit rejects (agentest
+# T1-006/T1-011/T2-003). They match the `idempotentHint: false` hints in
+# agent_meta/tools.json; `fill` and `select` set the value twice to the same
+# state, so they stay repeatable.
+NON_IDEMPOTENT_TOOL_NAMES: Final[frozenset[str]] = frozenset({"navigate", "click", "press_key"})
+
+# A transient provider failure (503/429/timeout) is retried inside the step so
+# an infrastructure blip does not throw away a whole case attempt. The harness
+# still owns the final infra retry with a fresh browser context.
+DEFAULT_MODEL_RETRIES: Final = 2
+DEFAULT_MODEL_RETRY_BACKOFF_S: Final = 1.5
+MAX_MODEL_RETRY_BACKOFF_S: Final = 10.0
 
 
 class AgentConfigError(ConfigError):
@@ -126,7 +147,7 @@ def tool_schemas() -> list[dict[str, Any]]:
             "name": "navigate",
             "description": (
                 "Open an absolute URL on an allowed host, or a path relative to "
-                "the base URL."
+                "the base URL. Repeating identical arguments is refused."
             ),
             "parameters": {
                 "type": "object",
@@ -136,7 +157,11 @@ def tool_schemas() -> list[dict[str, Any]]:
         },
         {
             "name": "click",
-            "description": "Click the first element matching a selector from the page snapshot.",
+            "description": (
+                "Click the first element matching a selector. Prefer a role "
+                'selector such as role=button[name="Log in"] or text=Log in. '
+                "Repeating identical arguments is refused."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {"selector": {"type": "string"}},
@@ -146,7 +171,8 @@ def tool_schemas() -> list[dict[str, Any]]:
         {
             "name": "fill",
             "description": (
-                "Replace the value of an input or textarea. Pass "
+                "Replace the value of an input or textarea. The selector is a "
+                'role selector such as role=textbox[name="Email"] or CSS. Pass '
                 "{{TEST_USERNAME}} or {{TEST_PASSWORD}} for credentials; the tool "
                 "substitutes the real value."
             ),
@@ -173,7 +199,10 @@ def tool_schemas() -> list[dict[str, Any]]:
         },
         {
             "name": "press_key",
-            "description": "Press a keyboard key, on an element when a selector is given.",
+            "description": (
+                "Press a keyboard key, on an element when a selector is given. "
+                "Repeating identical arguments is refused."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -437,7 +466,6 @@ def _response_model(response: Any) -> str | None:
     return _model_name(response)
 
 
-
 @dataclass(slots=True)
 class _Runtime:
     """Everything a node needs, resolved once per test case."""
@@ -456,6 +484,8 @@ class _Runtime:
     telemetry: CaseTelemetry | None = None
     model_name: str | None = None
     provider_name: str = DEFAULT_PROVIDER
+    max_model_retries: int = DEFAULT_MODEL_RETRIES
+    model_retry_backoff_s: float = DEFAULT_MODEL_RETRY_BACKOFF_S
     bound_model: Any = field(init=False)
 
     def __post_init__(self) -> None:
@@ -474,6 +504,15 @@ class _ToolOutcome:
     error: str | None = None
     duration_ms: int = 0
     evidence: Evidence | None = None
+
+
+@dataclass(slots=True)
+class _ModelReply:
+    """One successful model call plus the timestamps of the attempt that made it."""
+
+    response: Any
+    started_ns: int
+    ended_ns: int
 
 
 def build_agent_graph(runtime: _Runtime) -> CompiledStateGraph:
@@ -499,6 +538,51 @@ def build_agent_graph(runtime: _Runtime) -> CompiledStateGraph:
 
     def safe_arguments(arguments: Mapping[str, Any]) -> dict[str, Any]:
         return runtime.redactor.redact_data(dict(arguments))
+
+    def invoke_model(messages: Sequence[Any]) -> _ModelReply | dict[str, Any]:
+        """Invoke the model, retrying transient provider failures.
+
+        Returns the reply with the timestamps of the successful attempt, or a
+        finish-state dict when the provider keeps failing. Each attempt is
+        recorded as its own ``chat`` span, so a retried 503 stays visible in the
+        trace. Retries never consume a step or advance the turn: the same step
+        is simply asked again after a short backoff.
+        """
+        attempt = 0
+        while True:
+            started_ns = time.time_ns()
+            try:
+                response = runtime.bound_model.invoke(messages)
+            except Exception as error:  # provider outage is an infrastructure error
+                ended_ns = time.time_ns()
+                if runtime.telemetry is not None:
+                    runtime.telemetry.record_chat(
+                        input_messages=_chat_input(messages),
+                        request_model=runtime.model_name,
+                        provider_name=runtime.provider_name,
+                        duration_ms=max(0, round((ended_ns - started_ns) / 1_000_000)),
+                        started_ns=started_ns,
+                        ended_ns=ended_ns,
+                        error=short_error(error),
+                    )
+                if attempt >= runtime.max_model_retries or not is_transient_model_error(error):
+                    return finish_error(f"the model call failed: {short_error(error)}")
+                try:
+                    runtime.guardrails.check_time()
+                except TimeLimitExceededError as limit_error:
+                    return finish_error(str(limit_error))
+                delay = min(
+                    runtime.model_retry_backoff_s * (2**attempt),
+                    MAX_MODEL_RETRY_BACKOFF_S,
+                )
+                time.sleep(max(delay, 0.0))
+                attempt += 1
+                continue
+            return _ModelReply(
+                response=response,
+                started_ns=started_ns,
+                ended_ns=time.time_ns(),
+            )
 
     def observe(state: AgentState) -> dict[str, Any]:
         if state.get("done"):
@@ -527,27 +611,10 @@ def build_agent_graph(runtime: _Runtime) -> CompiledStateGraph:
             SystemMessage(content=build_system_prompt(redactor=runtime.redactor)),
             HumanMessage(content=f"{runtime.case_prompt}\n\n{step_prompt}"),
         ]
-        started_ns = time.time_ns()
-        try:
-            response = runtime.bound_model.invoke(messages)
-        except Exception as error:  # provider outage is an infrastructure error
-            if runtime.telemetry is not None:
-                ended_ns = time.time_ns()
-                runtime.telemetry.record_chat(
-                    input_messages=_chat_input(messages),
-                    request_model=runtime.model_name,
-                    provider_name=runtime.provider_name,
-                    duration_ms=max(0, round((ended_ns - started_ns) / 1_000_000)),
-                    started_ns=started_ns,
-                    ended_ns=ended_ns,
-                    error=short_error(error),
-                )
-            return {
-                **finish_error(f"the model call failed: {short_error(error)}"),
-                "turn": turn,
-            }
-
-        ended_ns = time.time_ns()
+        reply = invoke_model(messages)
+        if isinstance(reply, dict):
+            return {**reply, "turn": turn}
+        response = reply.response
         parsed = parse_tool_call(response)
         if isinstance(parsed, ToolCall) and parsed.call_id is None:
             parsed = ToolCall(
@@ -566,9 +633,9 @@ def build_agent_graph(runtime: _Runtime) -> CompiledStateGraph:
                 provider_name=runtime.provider_name,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
-                duration_ms=max(0, round((ended_ns - started_ns) / 1_000_000)),
-                started_ns=started_ns,
-                ended_ns=ended_ns,
+                duration_ms=max(0, round((reply.ended_ns - reply.started_ns) / 1_000_000)),
+                started_ns=reply.started_ns,
+                ended_ns=reply.ended_ns,
             )
 
         if isinstance(parsed, str):
@@ -608,6 +675,21 @@ def build_agent_graph(runtime: _Runtime) -> CompiledStateGraph:
             except BrowserSessionError as error:
                 return reject_call(state, call, short_error(error))
             call = ToolCall(name=call.name, arguments=arguments, call_id=call.call_id)
+
+        if call.name in NON_IDEMPOTENT_TOOL_NAMES:
+            signature = action_signature(call)
+            if signature in state.get("executed_actions", []):
+                return reject_call(
+                    state,
+                    call,
+                    (
+                        f"refused: an identical {call.name} call already ran in this "
+                        "test case and replaying it would repeat the same side effect. "
+                        "Read the observation, assert what is on screen, or choose a "
+                        "different element or action. If the page cannot progress, "
+                        "finish with verdict 'fail' and say why."
+                    ),
+                )
 
         try:
             runtime.guardrails.check_tool_call(call.name, arguments)
@@ -785,6 +867,11 @@ def build_agent_graph(runtime: _Runtime) -> CompiledStateGraph:
             "steps": [step],
             "history": [note],
         }
+        if call.name in NON_IDEMPOTENT_TOOL_NAMES and outcome.ok:
+            # Record the successful side effect so an identical replay is refused
+            # later. A failed action is not recorded: retrying it is recovery, and
+            # the standards audit only counts duplicate *successful* writes.
+            update["executed_actions"] = [action_signature(call)]
         if outcome.evidence is not None:
             update["evidence"] = [outcome.evidence]
         emit(step)
@@ -838,6 +925,8 @@ def run_test_case(
     redactor: SecretRedactor | None = None,
     on_step: StepListener | None = None,
     telemetry: CaseTelemetry | None = None,
+    max_model_retries: int = DEFAULT_MODEL_RETRIES,
+    model_retry_backoff_s: float = DEFAULT_MODEL_RETRY_BACKOFF_S,
 ) -> AgentResult:
     """Run one approved test case through the agent graph.
 
@@ -846,11 +935,19 @@ def run_test_case(
     ``assertions`` are omitted they are wired with the same guardrails and
     redactor. The model defaults to :func:`build_chat_model`.
 
+    ``max_model_retries`` extra attempts are made when the provider fails
+    transiently (503/429/timeout), waiting ``model_retry_backoff_s`` and then
+    doubling it. Tests pass ``0`` so they never sleep.
+
     When ``story`` is supplied, its ``preconditions``, ``hints`` and
     ``start_path`` are added to the case brief, and the browser is opened on
     ``start_path`` before the first observation.
     """
     started = time.perf_counter()
+    if max_model_retries < 0:
+        raise AgentConfigError("max_model_retries must not be negative")
+    if model_retry_backoff_s < 0:
+        raise AgentConfigError("model_retry_backoff_s must not be negative")
 
     if guardrails is None:
         if settings is None:
@@ -917,6 +1014,8 @@ def run_test_case(
         on_step=on_step,
         telemetry=telemetry,
         model_name=model_name,
+        max_model_retries=max_model_retries,
+        model_retry_backoff_s=model_retry_backoff_s,
     )
     graph = build_agent_graph(runtime)
     guardrails.start()
@@ -945,6 +1044,7 @@ def run_test_case(
         "history": [],
         "evidence": [],
         "steps": [],
+        "executed_actions": [],
         "finish_rejections": 0,
         "done": False,
         "status": None,

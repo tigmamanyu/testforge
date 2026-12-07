@@ -5,30 +5,26 @@
 id: login-smoke
 title: Registered user can log in
 base_url: ${BASE_URL}
-start_path: /login
+start_path: ${BASE_URL}/login
 
 user_story: |
   As a registered user
-  I want to log in with my email address and password
-  So that I can reach my dashboard
+  I want to log in with my email and password
+  So that I can reach my home at `${BASE_URL}/` route
 
 preconditions:
-  - Test user already exists and is logged out
-  - Login form is on /login (no modal)
+  - Test user is not logged in and has a valid account with email `{{TEST_USERNAME}}` and password `{{TEST_PASSWORD}}`.
+  - Login form is on `${BASE_URL}/login` (no modal)
 
 acceptance_criteria:
   - id: ac-1
-    criterion: Entering valid credentials navigates to the dashboard.
+    criterion: Entering valid credentials navigates to the home page.
     expect:
-      url_path: /dashboard
+      url_path: ${BASE_URL}/
   - id: ac-2
-    criterion: The dashboard shows the signed-in user's email address.
-    expect:
-      text_visible: "{{TEST_USERNAME}}"
-  - id: ac-3
     criterion: Entering an invalid password shows an error and stays on the login page.
     expect:
-      url_path: /login
+      url_path: ${BASE_URL}/login
       text_visible: "Invalid email or password"
 
 test_data:
@@ -38,12 +34,12 @@ test_data:
 
 hints:
   known_routes:
-    login: /login
-    dashboard: /dashboard
+    login: ${BASE_URL}/login
+    home: ${BASE_URL}/
   out_of_scope:
     - sign-up, forgot-password, social login
 
 limits:
-  max_steps: 12
+  max_steps: 20
 
 tags: [smoke, auth]
