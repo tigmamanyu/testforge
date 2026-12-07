@@ -109,6 +109,7 @@ class TestRunner:
         base_url: str,
         spec_id: str,
         artifacts: RunArtifacts,
+        story: Story | None = None,
         model_factory: ModelFactory | None = None,
         case_timeout_s: float | None = None,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
@@ -123,11 +124,16 @@ class TestRunner:
             raise HarnessConfigError("max_attempts must be at least 1")
         if case_timeout_s is not None and case_timeout_s <= 0:
             raise HarnessConfigError("case_timeout_s must be greater than zero")
+        if story is not None and story.limits.max_steps is not None:
+            settings = settings.model_copy(
+                update={"max_steps_per_test": story.limits.max_steps}
+            )
 
         self.settings = settings
         self.base_url = base_url
         self.spec_id = spec_id
         self.artifacts = artifacts
+        self.story = story
         self.model_factory = model_factory
         self.case_timeout_s = case_timeout_s or settings.run_timeout_s
         self.max_attempts = max_attempts
@@ -289,6 +295,7 @@ class TestRunner:
             result = run_test_case(
                 case,
                 session=session,
+                story=self.story,
                 model=model,
                 settings=self.settings,
                 guardrails=guardrails,
@@ -425,6 +432,13 @@ def run_cases(
         raise HarnessConfigError("pass either model or model_factory, not both")
 
     resolved_settings = settings or get_settings()
+    if story is not None and story.limits.max_steps is not None:
+        # A spec-level limit wins over MAX_STEPS_PER_TEST for this run. The
+        # copied settings keep the caller's object untouched while making the
+        # prompt budget and the guardrail cap agree.
+        resolved_settings = resolved_settings.model_copy(
+            update={"max_steps_per_test": story.limits.max_steps}
+        )
     story_base = story.base_url if story is not None else None
     resolved_base_url = base_url or story_base or resolved_settings.base_url
     if not resolved_base_url:
@@ -455,6 +469,7 @@ def run_cases(
         base_url=resolved_base_url,
         spec_id=resolved_spec_id,
         artifacts=resolved_artifacts,
+        story=story,
         model_factory=model_factory,
         case_timeout_s=case_timeout_s,
         max_attempts=max_attempts,

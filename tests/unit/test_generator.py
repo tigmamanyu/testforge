@@ -204,6 +204,31 @@ def test_prompt_contains_criteria_placeholders_and_quality_rules() -> None:
     assert "http://localhost:5173" in prompt
 
 
+def test_prompt_contains_new_spec_fields() -> None:
+    story = make_story(
+        start_path="/login",
+        preconditions=["Test user exists."],
+        acceptance_criteria=[
+            {
+                "id": "ac-1",
+                "criterion": "Valid credentials navigate to the dashboard.",
+                "expect": {"url_path": "/dashboard", "text_visible": "Welcome"},
+            }
+        ],
+        hints={"known_routes": {"login": "/login"}, "out_of_scope": ["sign-up"]},
+        limits={"max_steps": 12},
+    )
+
+    prompt = build_generation_prompt(story)
+
+    assert "START PAGE: /login" in prompt
+    assert "PRECONDITIONS (assume these are true):" in prompt
+    assert "- Test user exists." in prompt
+    assert "expect: url_path=/dashboard, text_visible='Welcome'" in prompt
+    assert "- Known routes: login -> /login" in prompt
+    assert "- Out of scope: sign-up" in prompt
+
+
 def test_prompt_redacts_a_literal_secret_in_the_spec() -> None:
     story = make_story(test_data={"password": "literal-secret"})
     redactor = SecretRedactor({"{{TEST_PASSWORD}}": "literal-secret"})

@@ -51,7 +51,7 @@ from webtest_agent.browser.observe import PageObserver
 from webtest_agent.browser.session import BrowserSession, BrowserSessionError, short_error
 from webtest_agent.browser.tools import BrowserTools, ToolResult
 from webtest_agent.config import ConfigError, Settings
-from webtest_agent.models import StepResult, TestCase, TestStatus
+from webtest_agent.models import StepResult, Story, TestCase, TestStatus
 from webtest_agent.safety.guardrails import (
     Guardrails,
     GuardrailViolation,
@@ -827,6 +827,7 @@ def run_test_case(
     case: TestCase,
     *,
     session: BrowserSession,
+    story: Story | None = None,
     model: ToolCallingModel | None = None,
     settings: Settings | None = None,
     tools: BrowserTools | None = None,
@@ -844,6 +845,10 @@ def run_test_case(
     built from ``settings`` so safety is fail-closed; when ``tools`` or
     ``assertions`` are omitted they are wired with the same guardrails and
     redactor. The model defaults to :func:`build_chat_model`.
+
+    When ``story`` is supplied, its ``preconditions``, ``hints`` and
+    ``start_path`` are added to the case brief, and the browser is opened on
+    ``start_path`` before the first observation.
     """
     started = time.perf_counter()
 
@@ -869,6 +874,24 @@ def run_test_case(
     config = prompt_config or PromptConfig(max_steps=guardrails.max_steps)
     model_name = _model_name(model) or (settings.gemini_model if settings is not None else None)
 
+    story_preconditions = tuple(story.preconditions) if story is not None else ()
+    known_routes = story.hints.known_routes if story is not None else None
+    out_of_scope = tuple(story.hints.out_of_scope) if story is not None else ()
+    start_url: str | None = None
+    if story is not None and story.start_path:
+        try:
+            start_url = session.resolve_url(story.start_path)
+        except BrowserSessionError as error:
+            reason = runtime_redactor.redact(
+                f"could not resolve the start page {story.start_path!r}: {short_error(error)}"
+            )
+            return AgentResult(
+                case_id=case.id,
+                status=TestStatus.ERROR,
+                reason=reason,
+                duration_ms=round((time.perf_counter() - started) * 1000),
+            )
+
     runtime = _Runtime(
         session=session,
         tools=tools
@@ -884,6 +907,10 @@ def run_test_case(
         case_prompt=build_case_prompt(
             case,
             base_url=base_url,
+            start_url=start_url,
+            preconditions=story_preconditions,
+            known_routes=known_routes,
+            out_of_scope=out_of_scope,
             allowed_hosts=allowed_hosts,
             redactor=runtime_redactor,
         ),
@@ -893,6 +920,20 @@ def run_test_case(
     )
     graph = build_agent_graph(runtime)
     guardrails.start()
+
+    if start_url is not None:
+        opened = runtime.tools.navigate(start_url)
+        if not opened.ok:
+            reason = runtime_redactor.redact(
+                f"could not open the start page {start_url}: "
+                f"{opened.error or 'navigation failed'}"
+            )
+            return AgentResult(
+                case_id=case.id,
+                status=TestStatus.ERROR,
+                reason=reason,
+                duration_ms=round((time.perf_counter() - started) * 1000),
+            )
 
     initial: AgentState = {
         "case_id": case.id,

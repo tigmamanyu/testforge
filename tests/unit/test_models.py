@@ -50,9 +50,92 @@ def test_story_rejects_duplicate_criterion_ids() -> None:
         )
 
 
-def test_story_rejects_unknown_fields() -> None:
-    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-        make_story(unexpected="typo")
+def test_story_keeps_unknown_fields_for_forward_compatibility() -> None:
+    story = make_story(future_field={"nested": True})
+
+    assert story.model_extra == {"future_field": {"nested": True}}
+
+
+def test_story_applies_defaults_for_the_new_spec_fields() -> None:
+    story = make_story()
+
+    assert story.start_path is None
+    assert story.preconditions == []
+    assert story.hints.known_routes == {}
+    assert story.hints.out_of_scope == []
+    assert story.limits.max_steps is None
+    assert story.start_url() == story.base_url
+    assert story.effective_max_steps(25) == 25
+
+
+def test_story_parses_the_new_spec_fields() -> None:
+    story = make_story(
+        start_path="/login",
+        preconditions=[" user exists ", "user exists", ""],
+        acceptance_criteria=[
+            {
+                "id": "ac-1",
+                "criterion": "Valid credentials log in.",
+                "expect": {"url_path": "/dashboard", "text_visible": "Welcome"},
+            }
+        ],
+        hints={"known_routes": {"login": "/login"}, "out_of_scope": ["sign-up"]},
+        limits={"max_steps": 12},
+        future_field="kept",
+    )
+
+    assert story.start_path == "/login"
+    assert story.preconditions == ["user exists"]
+    assert story.acceptance_criteria[0].expect is not None
+    assert story.acceptance_criteria[0].expect.url_path == "/dashboard"
+    assert story.acceptance_criteria[0].expect.text_visible == "Welcome"
+    assert story.hints.known_routes == {"login": "/login"}
+    assert story.hints.out_of_scope == ["sign-up"]
+    assert story.limits.max_steps == 12
+    assert story.effective_max_steps(25) == 12
+    assert story.start_url() == "http://localhost:5173/login"
+    assert story.model_extra == {"future_field": "kept"}
+
+
+def test_story_accepts_an_absolute_start_path() -> None:
+    story = make_story(start_path="http://localhost:5173/app")
+
+    assert story.start_url() == "http://localhost:5173/app"
+
+
+@pytest.mark.parametrize(
+    "bad_start_path",
+    [
+        "login",
+        "ftp://example.com",
+        "http://user:secret@example.com",
+    ],
+)
+def test_story_rejects_invalid_start_paths(bad_start_path: str) -> None:
+    with pytest.raises(ValidationError, match="start_path"):
+        make_story(start_path=bad_start_path)
+
+
+@pytest.mark.parametrize("bad_max_steps", [0, -1, 201])
+def test_story_rejects_out_of_range_max_steps(bad_max_steps: int) -> None:
+    with pytest.raises(ValidationError, match="max_steps"):
+        make_story(limits={"max_steps": bad_max_steps})
+
+
+def test_criterion_expect_keeps_unknown_assertion_keys() -> None:
+    story = make_story(
+        acceptance_criteria=[
+            {
+                "id": "ac-1",
+                "criterion": "Two rows are shown.",
+                "expect": {"url_path": "/rows", "count": 2},
+            }
+        ]
+    )
+
+    expect = story.acceptance_criteria[0].expect
+    assert expect is not None
+    assert expect.model_extra == {"count": 2}
 
 
 @pytest.mark.parametrize(

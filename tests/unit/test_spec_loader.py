@@ -38,6 +38,19 @@ def test_loads_the_sample_spec() -> None:
     assert story.base_url == "http://localhost:5173"
     assert [criterion.id for criterion in story.acceptance_criteria] == ["ac-1", "ac-2", "ac-3"]
     assert story.tags == ["smoke", "auth"]
+    assert story.start_path == "/login"
+    assert story.preconditions == [
+        "Test user already exists and is logged out",
+        "Login form is on /login (no modal)",
+    ]
+    assert story.acceptance_criteria[0].expect is not None
+    assert story.acceptance_criteria[0].expect.url_path == "/dashboard"
+    assert story.acceptance_criteria[1].expect is not None
+    assert story.acceptance_criteria[1].expect.text_visible == "{{TEST_USERNAME}}"
+    assert story.hints.known_routes == {"login": "/login", "dashboard": "/dashboard"}
+    assert story.hints.out_of_scope == ["sign-up, forgot-password, social login"]
+    assert story.limits.max_steps == 12
+    assert story.start_url() == "http://localhost:5173/login"
 
 
 def test_test_data_placeholders_are_preserved_verbatim() -> None:
@@ -52,7 +65,7 @@ def test_test_data_placeholders_are_preserved_verbatim() -> None:
 
     assert story.test_data["username"] == "{{TEST_USERNAME}}"
     assert story.test_data["password"] == "{{TEST_PASSWORD}}"
-    assert story.test_data["invalid_password"] == "{{TEST_PASSWORD}}_wrong"
+    assert story.test_data["invalid_password"] == "not-the-password-1!"
     assert "real-secret" not in story.model_dump_json()
     assert "real-user@example.com" not in story.model_dump_json()
 
@@ -98,11 +111,17 @@ def test_dotenv_file_is_used_by_default(
     assert story.base_url == "http://localhost:5173"
 
 
-def test_rejects_unknown_fields() -> None:
-    with pytest.raises(SpecError) as excinfo:
-        load_spec_text(spec_yaml(unexpected="typo"), env={})
+def test_keeps_unknown_fields_for_forward_compatibility() -> None:
+    story = load_spec_text(spec_yaml(unexpected="typo"), env={})
 
-    assert "unexpected" in str(excinfo.value)
+    assert story.model_extra == {"unexpected": "typo"}
+
+
+def test_still_rejects_a_missing_required_field() -> None:
+    text = spec_yaml().replace("acceptance_criteria:", "acceptance_criterion:")
+
+    with pytest.raises(SpecError, match="acceptance_criteria"):
+        load_spec_text(text, env={})
 
 
 def test_rejects_missing_required_fields() -> None:

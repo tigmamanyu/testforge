@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field, ValidationError
 from webtest_agent.agent.llm import build_chat_model
 from webtest_agent.agent.prompts import format_test_data
 from webtest_agent.config import ConfigError, Settings
-from webtest_agent.models import Story, TestCase, format_validation_error
+from webtest_agent.models import Expectation, Story, TestCase, format_validation_error
 from webtest_agent.safety.redact import SecretRedactor
 
 CaseCategory = Literal["positive", "negative", "boundary"]
@@ -134,6 +134,9 @@ unrelated checks into a single case.
 - `expected` outcomes must be observable in the page: a URL, visible text, an \
 element's presence/absence, a count or an error message. Do not write \
 outcomes such as "the app works" or "the user is happy".
+- When an acceptance criterion carries an `expect` annotation, at least one \
+case covering that criterion must include an `expected` outcome that matches \
+its `url_path` and/or `text_visible`.
 - Do not prescribe CSS selectors or implementation details; the browser agent \
 discovers the page itself.
 - `data` may only use keys from TEST DATA, or literal values explicitly \
@@ -190,6 +193,20 @@ def build_generation_model(
     return chat.with_structured_output(GeneratedCases, method="json_schema")
 
 
+def _format_expectation(expect: Expectation | None) -> str:
+    """Render an ``expect`` annotation for the generation brief."""
+    if expect is None:
+        return ""
+    details: list[str] = []
+    if expect.url_path:
+        details.append(f"url_path={expect.url_path}")
+    if expect.text_visible:
+        details.append(f"text_visible={expect.text_visible!r}")
+    for key, value in (expect.model_extra or {}).items():
+        details.append(f"{key}={value!r}")
+    return f" (expect: {', '.join(details)})" if details else ""
+
+
 def build_generation_prompt(
     story: Story,
     *,
@@ -204,7 +221,7 @@ def build_generation_prompt(
     """
     cfg = config or GeneratorConfig()
     criteria = "\n".join(
-        f"- {criterion.id}: {criterion.criterion}"
+        f"- {criterion.id}: {criterion.criterion}{_format_expectation(criterion.expect)}"
         for criterion in story.acceptance_criteria
     )
     tags = ", ".join(story.tags) or "(none)"
@@ -212,22 +229,42 @@ def build_generation_prompt(
         f"STORY {story.id}: {story.title}",
         "",
         f"BASE URL: {story.base_url}",
-        "",
-        "USER STORY:",
-        story.user_story,
-        "",
-        "ACCEPTANCE CRITERIA (every id must be covered):",
-        criteria,
-        "",
-        "TEST DATA AVAILABLE (placeholders are substituted by the browser tools):",
-        format_test_data(story.test_data, redactor=redactor),
-        "",
-        f"TAGS: {tags}",
-        "",
-        "REQUEST",
-        f"Generate between 1 and {cfg.max_cases} test cases. Aim for about "
-        f"{cfg.target_cases} cases; fewer is fine for a small story.",
     ]
+    if story.start_path:
+        lines.append(f"START PAGE: {story.start_path}")
+    lines.extend(["", "USER STORY:", story.user_story, ""])
+    if story.preconditions:
+        lines.append("PRECONDITIONS (assume these are true):")
+        lines.extend(f"- {item}" for item in story.preconditions)
+        lines.append("")
+    lines.extend(
+        [
+            "ACCEPTANCE CRITERIA (every id must be covered):",
+            criteria,
+            "",
+            "TEST DATA AVAILABLE (placeholders are substituted by the browser tools):",
+            format_test_data(story.test_data, redactor=redactor),
+            "",
+            f"TAGS: {tags}",
+        ]
+    )
+    if story.hints.known_routes or story.hints.out_of_scope:
+        lines.extend(["", "HINTS:"])
+        if story.hints.known_routes:
+            routes = ", ".join(
+                f"{name} -> {path}" for name, path in story.hints.known_routes.items()
+            )
+            lines.append(f"- Known routes: {routes}")
+        if story.hints.out_of_scope:
+            lines.append(f"- Out of scope: {'; '.join(story.hints.out_of_scope)}")
+    lines.extend(
+        [
+            "",
+            "REQUEST",
+            f"Generate between 1 and {cfg.max_cases} test cases. Aim for about "
+            f"{cfg.target_cases} cases; fewer is fine for a small story.",
+        ]
+    )
     requirements: list[str] = [
         "Every acceptance criterion id must appear in at least one case's `covers` list.",
     ]

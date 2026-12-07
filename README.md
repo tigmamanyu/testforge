@@ -71,35 +71,51 @@ Start by copying `specs/example_login.yaml` and editing it.
 
 ```yaml
 # specs/example_login.yaml
-id: login-smoke                       # short, unique id; letters/digits . _ : - only
+id: login-smoke
 title: Registered user can log in
-
-# Either a literal URL or ${BASE_URL} resolved from .env
 base_url: ${BASE_URL}
+start_path: /login                    # NEW: first page to open
 
 user_story: |
   As a registered user
   I want to log in with my email address and password
   So that I can reach my dashboard
 
+preconditions:                        # NEW: state the agent can assume
+  - Test user already exists and is logged out
+  - Login form is on /login (no modal)
+
 acceptance_criteria:
   - id: ac-1
     criterion: Entering valid credentials navigates to the dashboard.
+    expect:                           # NEW: maps to assert_* tools
+      url_path: /dashboard
   - id: ac-2
     criterion: The dashboard shows the signed-in user's email address.
+    expect:
+      text_visible: "{{TEST_USERNAME}}"
   - id: ac-3
     criterion: Entering an invalid password shows an error and stays on the login page.
+    expect:
+      url_path: /login
+      text_visible: "Invalid email or password"
 
-# Values the browser agent may type. Credentials use placeholders; the real
-# values live only in .env and are substituted at typing time.
 test_data:
   username: "{{TEST_USERNAME}}"
   password: "{{TEST_PASSWORD}}"
-  invalid_password: "{{TEST_PASSWORD}}_wrong"
+  invalid_password: "not-the-password-1!"   # CHANGED: literal, not a secret
 
-tags:
-  - smoke
-  - auth
+hints:                                # NEW: keeps the agent from exploring
+  known_routes:
+    login: /login
+    dashboard: /dashboard
+  out_of_scope:
+    - sign-up, forgot-password, social login
+
+limits:
+  max_steps: 12                       # NEW: per-spec override of MAX_STEPS_PER_TEST
+
+tags: [smoke, auth]
 ```
 
 ### 3.2 What each field means
@@ -109,13 +125,23 @@ tags:
 | `id` | yes | Unique spec id. Must match `^[A-Za-z0-9][A-Za-z0-9._:-]*$`. |
 | `title` | yes | Short human-readable title. |
 | `base_url` | yes | Absolute `http(s)` URL. No embedded credentials, no `#fragment`. Use `${BASE_URL}` to keep it out of the file. |
+| `start_path` | no | First page to open: a site-relative path such as `/login` or an absolute URL (default: `base_url`). |
 | `user_story` | yes | Free text. Keep the "As a… I want… So that…" shape. |
+| `preconditions` | no | List of assumptions the agent may rely on (default `[]`). They are added to every case brief. |
 | `acceptance_criteria` | yes | At least one item, each with a unique `id` and a `criterion` sentence. |
+| `acceptance_criteria[].expect` | no | Observable outcome for the criterion: `url_path` and/or `text_visible`. Maps to the `assert_url` / `assert_text` tools. |
 | `test_data` | no | Key/value map (default `{}`). Values are made available to the agent when it types. |
+| `hints` | no | Optional `known_routes` map and `out_of_scope` list that keep the agent from exploring unrelated pages. |
+| `limits` | no | Optional `max_steps` (1–200) that overrides `MAX_STEPS_PER_TEST` for this spec. |
 | `tags` | no | List of short labels (default `[]`). They are copied onto generated cases. |
 
-Unknown fields are rejected, so the loader catches typos such as `acceptance_criterion`.
-Duplicate acceptance-criterion ids are also rejected.
+Unknown top-level and criterion fields are preserved, so a spec written for a newer
+version still loads on an older checkout. Required fields are still validated, so a typo
+such as `acceptance_criterion` fails with a clear "Field required" error. Duplicate
+acceptance-criterion ids are also rejected.
+
+`limits.max_steps` wins over `MAX_STEPS_PER_TEST` for that spec, and the prompt budget and
+guardrail cap use the same effective value.
 
 ### 3.3 How to write good acceptance criteria
 

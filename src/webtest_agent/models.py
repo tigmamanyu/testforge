@@ -14,7 +14,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any, Self
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from pydantic import (
     BaseModel,
@@ -81,28 +81,95 @@ class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
-class AcceptanceCriterion(_Model):
+class _SpecModel(BaseModel):
+    """Base for spec-facing models.
+
+    Specs evolve independently of the agent, so unknown keys are preserved
+    rather than rejected. A newer YAML file therefore still loads on an older
+    checkout; required fields keep their strict validation.
+    """
+
+    model_config = ConfigDict(extra="allow", str_strip_whitespace=True)
+
+
+class Expectation(_SpecModel):
+    """Observable outcome attached to one acceptance criterion.
+
+    ``url_path`` and ``text_visible`` map directly onto the ``assert_url`` and
+    ``assert_text`` browser tools. Unknown keys are kept so a spec can carry a
+    future assertion type without breaking the loader.
+    """
+
+    url_path: NonEmptyStr | None = None
+    text_visible: NonEmptyStr | None = None
+
+
+class Hints(_SpecModel):
+    """Navigation hints that keep the agent from exploring unrelated pages."""
+
+    known_routes: dict[str, NonEmptyStr] = Field(default_factory=dict)
+    out_of_scope: list[str] = Field(default_factory=list)
+
+    @field_validator("out_of_scope")
+    @classmethod
+    def _clean_out_of_scope(cls, values: list[str]) -> list[str]:
+        return _dedupe([value.strip() for value in values])
+
+
+class Limits(_SpecModel):
+    """Per-spec overrides for runtime limits."""
+
+    max_steps: int | None = Field(default=None, ge=1, le=200)
+
+
+class AcceptanceCriterion(_SpecModel):
     """One testable acceptance criterion from a story spec."""
 
     id: Identifier
     criterion: NonEmptyStr
+    expect: Expectation | None = None
 
 
-class Story(_Model):
+class Story(_SpecModel):
     """A user story plus its acceptance criteria and test data."""
 
     id: Identifier
     title: NonEmptyStr
     base_url: NonEmptyStr
+    start_path: str | None = None
     user_story: NonEmptyStr
+    preconditions: list[str] = Field(default_factory=list)
     acceptance_criteria: Annotated[list[AcceptanceCriterion], Field(min_length=1)]
     test_data: dict[str, Any] = Field(default_factory=dict)
+    hints: Hints = Field(default_factory=Hints)
+    limits: Limits = Field(default_factory=Limits)
     tags: list[str] = Field(default_factory=list)
 
     @field_validator("base_url")
     @classmethod
     def _valid_base_url(cls, value: str) -> str:
         return validate_http_url(value)
+
+    @field_validator("start_path")
+    @classmethod
+    def _valid_start_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        candidate = value.strip()
+        if not candidate:
+            return None
+        if candidate.startswith("//"):
+            raise ValueError(
+                "must be a site-relative path such as /login or an absolute http(s) URL"
+            )
+        if candidate.startswith("/"):
+            return candidate
+        return validate_http_url(candidate)
+
+    @field_validator("preconditions")
+    @classmethod
+    def _clean_preconditions(cls, values: list[str]) -> list[str]:
+        return _dedupe([value.strip() for value in values])
 
     @field_validator("tags")
     @classmethod
@@ -121,6 +188,22 @@ class Story(_Model):
             listed = ", ".join(sorted(duplicates))
             raise ValueError(f"duplicate acceptance criterion id(s): {listed}")
         return self
+
+    def start_url(self) -> str:
+        """Return the absolute first page to open.
+
+        ``start_path`` may be a site-relative path (``/login``) or an absolute
+        URL. Without one, the story's ``base_url`` is the starting point.
+        """
+        if not self.start_path:
+            return self.base_url
+        return urljoin(self.base_url, self.start_path)
+
+    def effective_max_steps(self, default: int) -> int:
+        """Return the per-spec step budget, falling back to ``default``."""
+        if self.limits.max_steps is None:
+            return default
+        return self.limits.max_steps
 
 
 class TestCase(_Model):

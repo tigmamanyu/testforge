@@ -100,6 +100,24 @@ def test_case_prompt_preserves_test_data_whitespace() -> None:
     assert "- password: two  spaces" in prompt
 
 
+def test_case_prompt_merges_story_preconditions_start_page_and_hints() -> None:
+    prompt = build_case_prompt(
+        make_case(preconditions=["The app is running."]),
+        start_url="http://localhost:5173/login",
+        preconditions=["Test user exists.", "The app is running."],
+        known_routes={"login": "/login", "dashboard": "/dashboard"},
+        out_of_scope=["sign-up", "forgot-password"],
+    )
+
+    assert "1. Test user exists." in prompt
+    assert "2. The app is running." in prompt
+    assert prompt.count("The app is running.") == 1
+    assert "START PAGE: http://localhost:5173/login" in prompt
+    assert "HINTS:" in prompt
+    assert "- Known routes: login -> /login, dashboard -> /dashboard" in prompt
+    assert "- Out of scope: sign-up; forgot-password" in prompt
+
+
 def test_case_prompt_includes_base_url_and_allowed_hosts() -> None:
     prompt = build_case_prompt(
         make_case(),

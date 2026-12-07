@@ -19,7 +19,7 @@ from webtest_agent.agent.graph import run_test_case
 from webtest_agent.agent.prompts import PromptConfig
 from webtest_agent.agent.state import AgentResult
 from webtest_agent.browser.session import BrowserSession
-from webtest_agent.models import StepResult
+from webtest_agent.models import StepResult, Story
 from webtest_agent.models import TestCase as CaseModel
 from webtest_agent.models import TestStatus as Status
 from webtest_agent.safety.guardrails import Guardrails
@@ -233,6 +233,51 @@ def test_provider_failure_is_reported_as_an_error(
     assert result.status is Status.ERROR
     assert "model call failed" in result.reason
     assert result.steps == ()
+
+
+def test_start_path_is_opened_before_the_first_observation(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    case = CaseModel(
+        id="start-1",
+        title="Start page",
+        goal="Check the start page is already open.",
+        expected=["The login page is shown."],
+    )
+    story = Story.model_validate(
+        {
+            "id": "login-smoke",
+            "title": "Login page",
+            "base_url": fixture_base_url,
+            "start_path": "/login.html",
+            "user_story": "As a user I want to log in.",
+            "preconditions": ["The app is running."],
+            "acceptance_criteria": [
+                {"id": "ac-1", "criterion": "The login page is shown."}
+            ],
+            "hints": {"known_routes": {"login": "/login.html"}},
+        }
+    )
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("assert_url", expected="login.html", outcome=1),
+        model.call("finish", verdict="pass", reason="The login page is open."),
+    ]
+
+    result = run_test_case(
+        case,
+        session=browser_session,
+        story=story,
+        model=model,
+        guardrails=guardrails_for(fixture_base_url),
+    )
+
+    assert result.status is Status.PASS
+    assert [step.tool for step in result.steps] == ["assert_url", "finish"]
+    prompt = str(model.messages[0][-1].content)
+    assert "START PAGE:" in prompt
+    assert "The app is running." in prompt
+    assert "Known routes: login -> /login.html" in prompt
 
 
 def test_step_limit_stops_a_model_that_never_finishes(

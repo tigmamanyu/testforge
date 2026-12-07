@@ -21,7 +21,7 @@ from webtest_agent.harness.runner import (
     run_cases,
 )
 from webtest_agent.harness.runner import TestRunner as Runner
-from webtest_agent.models import StepResult, Story
+from webtest_agent.models import RunReport, StepResult, Story
 from webtest_agent.models import TestCase as CaseModel
 from webtest_agent.models import TestResult as ResultModel
 from webtest_agent.models import TestStatus as Status
@@ -48,16 +48,16 @@ def make_case(case_id: str = "tc-1") -> CaseModel:
     )
 
 
-def make_story() -> Story:
-    return Story.model_validate(
-        {
-            "id": "login-smoke",
-            "title": "Registered user can log in",
-            "base_url": "http://story-host:9000",
-            "user_story": "As a registered user I want to log in.",
-            "acceptance_criteria": [{"id": "ac-1", "criterion": "Valid credentials log in."}],
-        }
-    )
+def make_story(**overrides: object) -> Story:
+    values: dict[str, object] = {
+        "id": "login-smoke",
+        "title": "Registered user can log in",
+        "base_url": "http://story-host:9000",
+        "user_story": "As a registered user I want to log in.",
+        "acceptance_criteria": [{"id": "ac-1", "criterion": "Valid credentials log in."}],
+    }
+    values.update(overrides)
+    return Story.model_validate(values)
 
 
 def make_runner(
@@ -272,6 +272,35 @@ def test_run_cases_prefers_the_story_base_url_and_spec_id(
     assert report.base_url == "http://story-host:9000"
     assert report.spec_id == "login-smoke"
     assert report.run_id == "story-run"
+
+
+def test_run_cases_applies_the_story_max_steps_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, int] = {}
+
+    def fake_run(self: Runner, cases: object) -> RunReport:
+        captured["max_steps"] = self.settings.max_steps_per_test
+        return RunReport(
+            run_id=self.artifacts.run_id,
+            spec_id=self.spec_id,
+            base_url=self.base_url,
+        )
+
+    monkeypatch.setattr(Runner, "run", fake_run)
+    settings = make_settings(max_steps_per_test=5)
+
+    report = run_cases(
+        [make_case()],
+        story=make_story(limits={"max_steps": 9}),
+        settings=settings,
+        runs_dir=tmp_path / "runs",
+    )
+
+    assert captured["max_steps"] == 9
+    # The caller's settings object is not mutated.
+    assert settings.max_steps_per_test == 5
+    assert report.base_url == "http://story-host:9000"
 
 
 def test_run_cases_requires_a_base_url(tmp_path: Path) -> None:

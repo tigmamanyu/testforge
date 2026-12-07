@@ -234,14 +234,34 @@ def format_test_data(
     return _redacted("\n".join(lines), redactor)
 
 
+def _dedupe_text(values: Sequence[str]) -> list[str]:
+    """Strip, drop blanks and de-duplicate strings while preserving order."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for value in values:
+        candidate = value.strip()
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            result.append(candidate)
+    return result
+
+
 def build_case_prompt(
     case: TestCase,
     *,
     base_url: str | None = None,
+    start_url: str | None = None,
+    preconditions: Sequence[str] = (),
+    known_routes: Mapping[str, str] | None = None,
+    out_of_scope: Sequence[str] = (),
     allowed_hosts: Sequence[str] = (),
     redactor: SecretRedactor | None = None,
 ) -> str:
-    """Render the test-case brief sent once at the start of a test."""
+    """Render the test-case brief sent once at the start of a test.
+
+    ``preconditions``, ``start_url``, ``known_routes`` and ``out_of_scope``
+    come from the story spec and are merged into the case-level brief.
+    """
     lines = [
         f"TEST CASE {case.id}: {case.title}",
         "",
@@ -249,8 +269,12 @@ def build_case_prompt(
         "",
         "PRECONDITIONS:",
     ]
-    if case.preconditions:
-        lines.extend(f"{index}. {item}" for index, item in enumerate(case.preconditions, start=1))
+    combined_preconditions = _dedupe_text([*preconditions, *case.preconditions])
+    if combined_preconditions:
+        lines.extend(
+            f"{index}. {item}"
+            for index, item in enumerate(combined_preconditions, start=1)
+        )
     else:
         lines.append("None.")
 
@@ -266,8 +290,17 @@ def build_case_prompt(
     )
     if base_url:
         lines.extend(["", f"BASE URL: {base_url}"])
+    if start_url:
+        lines.extend(["", f"START PAGE: {start_url}"])
     if allowed_hosts:
         lines.extend(["", f"ALLOWED HOSTS: {', '.join(allowed_hosts)}"])
+    if known_routes or out_of_scope:
+        lines.extend(["", "HINTS:"])
+        if known_routes:
+            rendered = ", ".join(f"{name} -> {path}" for name, path in known_routes.items())
+            lines.append(f"- Known routes: {rendered}")
+        if out_of_scope:
+            lines.append(f"- Out of scope: {'; '.join(out_of_scope)}")
     return _redacted("\n".join(lines), redactor)
 
 
