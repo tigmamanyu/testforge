@@ -65,8 +65,8 @@ class GeneratedDataEntry(BaseModel):
     key: str = Field(description="Test-data key, e.g. username or search_term.")
     value: str = Field(
         description=(
-            "Value to type. Use {{TEST_USERNAME}} or {{TEST_PASSWORD}} for "
-            "credentials; never invent a real credential."
+            "Value to type. Use any {{NAME}} placeholder from TEST DATA exactly "
+            "as shown; never invent a real credential."
         )
     )
 
@@ -141,8 +141,9 @@ its `url_path` and/or `text_visible`.
 discovers the page itself.
 - `data` may only use keys from TEST DATA, or literal values explicitly \
 described in the story. For credentials and other secrets, use the \
-placeholders exactly as shown ({{TEST_USERNAME}}, {{TEST_PASSWORD}}); never \
-invent a credential, email address or personal detail.
+placeholders exactly as shown ({{NAME}}, for example {{TEST_USERNAME}}, \
+{{TEST_PASSWORD}}, {{ADMIN_PASSWORD}}); never invent a credential, email \
+address or personal detail.
 - `preconditions` should be short and actionable, or an empty list.
 - Keep the total number of cases within the requested maximum.
 """

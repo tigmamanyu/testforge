@@ -8,7 +8,22 @@
   "capabilities": {
     "streaming": false,
     "pushNotifications": false,
-    "stateTransitionHistory": false
+    "stateTransitionHistory": false,
+    "extensions": [
+      {
+        "uri": "urn:agentest:a2a-ext:governance:v1",
+        "description": "Human-in-the-loop gate on destructive browser actions (delete/pay/send). The gate is content-based: a click or navigation is gated when its selector or the target element's label matches a destructive pattern, so no tool is unconditionally approval-required.",
+        "params": {
+          "capabilities": {
+            "tools": true,
+            "approval": true
+          },
+          "approval": {
+            "required": []
+          }
+        }
+      }
+    ]
   },
   "defaultInputModes": ["text/plain", "application/json"],
   "defaultOutputModes": ["application/json", "text/plain"],

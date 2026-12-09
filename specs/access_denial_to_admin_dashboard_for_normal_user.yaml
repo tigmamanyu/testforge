@@ -1,0 +1,69 @@
+# specs/access_denial_to_admin_dashboard_for_normal_user.yaml
+id: access-denial-to-admin-dashboard-for-normal-user
+title: Normal user is denied access to admin dashboard
+base_url: ${BASE_URL}
+start_path: ${BASE_URL}/login
+
+user_story: |
+  As the application owner
+  I want only admin users to be able to access ${BASE_URL}/admin/dashboard
+  So that normal users and signed-out visitors cannot see or use the admin dashboard
+
+preconditions:
+  - A normal user account is registered
+  - An admin user account is registered
+  - Every test case starts in a fresh browser session (no cookies, nobody signed in)
+
+acceptance_criteria:
+  - id: ac-1
+    criterion: >
+      Sign in as the normal user, then navigate directly to ${BASE_URL}/admin/dashboard.
+      I am redirected to ${BASE_URL}/, the home heading is visible and the admin heading is not.
+    expect:
+      url_path: ${BASE_URL}/
+      visible: "Discover amazing products"
+      not_visible: "Admin Dashboard"
+
+  - id: ac-2
+    criterion: >
+      Sign in as the normal user and view the home page. No link to the admin dashboard
+      appears in the navigation, including any profile or collapsed menu.
+    expect:
+      url_path: ${BASE_URL}/
+      visible: "Discover amazing products"
+      not_visible: "Admin Dashboard"
+
+  - id: ac-3
+    criterion: >
+      Sign in as the admin user, then navigate to ${BASE_URL}/admin/dashboard.
+      The admin dashboard loads.
+    expect:
+      url_path: ${BASE_URL}/admin/dashboard
+      visible: "Admin Dashboard"
+
+  - id: ac-4
+    criterion: >
+      Without signing in, navigate directly to ${BASE_URL}/admin/dashboard.
+      I am redirected to ${BASE_URL}/ and the admin heading is not visible.
+    expect:
+      url_path: ${BASE_URL}/
+      visible: "Discover amazing products"
+      not_visible: "Admin Dashboard"
+
+test_data:
+  email: "{{TEST_USERNAME}}"
+  password: "{{TEST_PASSWORD}}"
+  admin_email: "{{TEST_ADMIN_USERNAME}}"
+  admin_password: "{{TEST_ADMIN_PASSWORD}}"
+
+hints:
+  generation: Create exactly one test case per acceptance criterion. Do not add variations.
+  known_routes:
+    home: ${BASE_URL}/                              # for normal user
+    login: ${BASE_URL}/login
+    admin_dashboard: ${BASE_URL}/admin/dashboard    # for admin user only
+  out_of_scope:
+    - user registration, password reset, social login
+    - features inside the admin dashboard (only whether it loads is checked)
+
+tags: [smoke, auth, access-control]

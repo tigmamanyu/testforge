@@ -19,8 +19,10 @@ from langchain_core.messages import AIMessage
 from webtest_agent.browser.session import BrowserManager
 from webtest_agent.config import Settings
 from webtest_agent.harness.runner import run_cases
+from webtest_agent.models import ApprovalScope
 from webtest_agent.models import TestCase as CaseModel
 from webtest_agent.models import TestStatus as Status
+from webtest_agent.safety.approval import ApprovalDecision
 from webtest_agent.safety.redact import (
     PLACEHOLDER_PASSWORD,
     PLACEHOLDER_USERNAME,
@@ -205,6 +207,69 @@ def test_run_folder_contains_reports_steps_traces_and_failure_screenshots(
     assert "gen_ai.evaluation.result" in trace_text
     assert '\\"role\\": \\"user\\"' in trace_text
     assert "hunter2" not in trace_text
+
+
+def test_an_approved_action_is_recorded_in_steps_and_the_result(
+    browser_manager: BrowserManager,
+    fixture_base_url: str,
+    tmp_path: Path,
+) -> None:
+    class Approver:
+        def decide(self, request: object) -> ApprovalDecision:
+            return ApprovalDecision(True, ApprovalScope.RUN)
+
+    model = ScriptedModel(
+        [
+            ScriptedModel([]).call("navigate", url="/payment"),
+            ScriptedModel([]).call(
+                "finish",
+                verdict="fail",
+                reason="The fixture has no payment page to verify.",
+            ),
+        ]
+    )
+    case = CaseModel(
+        id="approval-1",
+        title="Payment page is reachable",
+        goal="Open the payment page.",
+        expected=["The payment page is shown."],
+    )
+
+    report = run_cases(
+        [case],
+        settings=settings_for(fixture_base_url),
+        model_factory=lambda: model,
+        runs_dir=tmp_path / "runs",
+        run_id="approval-run",
+        approver=Approver(),
+        manager=browser_manager,
+    )
+
+    result = report.results[0]
+    assert result.status is Status.FAIL
+    assert len(result.approvals) == 1
+    record = result.approvals[0]
+    assert record.case_id == "approval-1"
+    assert record.label == "pay"
+    assert record.granted is True
+    assert record.scope is ApprovalScope.RUN
+
+    case_dir = tmp_path / "runs" / "approval-run" / "artifacts" / "approval-1"
+    rows = [
+        json.loads(line)
+        for line in (case_dir / "steps.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    approvals = [row for row in rows if row["record_type"] == "approval"]
+    assert len(approvals) == 1
+    assert approvals[0]["label"] == "pay"
+    assert approvals[0]["granted"] is True
+    assert approvals[0]["attempt"] == 1
+    assert all(row["record_type"] in {"step", "approval"} for row in rows)
+    trace_text = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in (tmp_path / "runs" / "approval-run" / "traces").glob("*.jsonl")
+    )
+    assert "agentest.approval" in trace_text
 
 
 def test_an_infrastructure_error_is_retried_and_keeps_both_traces(

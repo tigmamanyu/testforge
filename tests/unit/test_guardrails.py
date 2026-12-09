@@ -187,6 +187,9 @@ def test_read_only_tools_are_not_blocked_by_action_patterns() -> None:
     assert guardrails.check_tool_call(
         "wait_for", {"selector": "#send-invoice"}
     ) == 2
+    assert guardrails.check_tool_call(
+        "assert_checked", {"selector": "#delete-everything", "outcome": 1}
+    ) == 3
 
 
 def test_from_settings_derives_the_host_and_redactor() -> None:

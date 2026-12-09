@@ -5,7 +5,7 @@
   "tools": [
     {
       "name": "navigate",
-      "description": "Open an absolute URL on an allowed host, or a path relative to the base URL. Replaying identical arguments within one test case is refused.",
+      "description": "Open an absolute URL on an allowed host, or a path relative to the base URL.",
       "inputSchema": {
         "type": "object",
         "properties": { "url": { "type": "string" } },
@@ -20,7 +20,7 @@
     },
     {
       "name": "click",
-      "description": "Click the first element matching a selector from the page snapshot. Replaying identical arguments within one test case is refused.",
+      "description": "Click the first element matching a selector from the page snapshot.",
       "inputSchema": {
         "type": "object",
         "properties": { "selector": { "type": "string" } },
@@ -71,7 +71,7 @@
     },
     {
       "name": "press_key",
-      "description": "Press a keyboard key, on an element when a selector is given. Replaying identical arguments within one test case is refused.",
+      "description": "Press a keyboard key, on an element when a selector is given.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -206,6 +206,26 @@
           "outcome": { "type": "integer", "minimum": 1 }
         },
         "required": ["selector", "expected", "outcome"]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "assert_checked",
+      "description": "Assert the checked state of checkbox or radio elements matching the selector. Pass expected=false to assert that none match.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "selector": { "type": "string" },
+          "expected": { "type": "boolean", "default": true },
+          "timeout_ms": { "type": "integer", "minimum": 0 },
+          "outcome": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["selector", "outcome"]
       },
       "annotations": {
         "readOnlyHint": true,

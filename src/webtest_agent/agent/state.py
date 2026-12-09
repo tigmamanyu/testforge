@@ -31,7 +31,6 @@ class ToolCall:
     arguments: dict[str, Any]
     call_id: str | None = None
 
-
 def action_signature(call: ToolCall) -> str:
     """Return a stable key for one page action, ignoring its transport id.
 
@@ -47,7 +46,6 @@ def action_signature(call: ToolCall) -> str:
         separators=(",", ":"),
     )
     return f"{call.name}:{arguments}"
-
 
 @dataclass(frozen=True, slots=True)
 class Evidence:
@@ -88,14 +86,13 @@ class AgentResult:
 class AgentState(TypedDict, total=False):
     """State passed between graph nodes.
 
-    ``history``, ``evidence``, ``steps`` and ``executed_actions`` are
+    ``history``, ``evidence``, ``steps`` and ``blocked_actions`` are
     append-only channels: each node returns only the new entry and LangGraph
     concatenates it. Everything else is a scalar that the latest node wins.
 
-    ``executed_actions`` holds the :func:`action_signature` of every
-    non-idempotent page action that actually ran. The guard consults it so an
-    identical ``navigate``/``click``/``press_key`` cannot be replayed within one
-    test case.
+    ``blocked_actions`` holds the signature of a call a human explicitly denied.
+    It is append-only, so a denial is final for that call: it is not re-prompted
+    and not re-recorded.
     """
 
     case_id: str
@@ -107,7 +104,7 @@ class AgentState(TypedDict, total=False):
     history: Annotated[list[StepNote], operator.add]
     evidence: Annotated[list[Evidence], operator.add]
     steps: Annotated[list[StepResult], operator.add]
-    executed_actions: Annotated[list[str], operator.add]
+    blocked_actions: Annotated[list[str], operator.add]
     finish_rejections: int
     done: bool
     status: TestStatus | None

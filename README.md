@@ -174,11 +174,21 @@ Practical rules:
 
 | Syntax | Where | Meaning |
 |---|---|---|
-| `${NAME}` | anywhere in the YAML | Replaced from the environment / `.env` **before** validation. Missing variables are a hard error. |
-| `{{NAME}}` | `test_data` values | Left untouched in prompts and logs. Browser tools substitute the real secret **only when typing**. |
+| `${NAME}` | anywhere in the YAML | Replaced from the environment / `.env` **before** validation. Missing variables are a hard error. Use this only for non-secret values. |
+| `{{NAME}}` | anywhere in the YAML | A secret placeholder. Left untouched in prompts and logs; browser tools and assertions substitute the real value only at typing/assertion time. |
 
-Use `${BASE_URL}` to avoid committing a URL. Use `{{TEST_USERNAME}}` / `{{TEST_PASSWORD}}`
-for credentials. Never paste a real password into the YAML.
+`{{NAME}}` resolves from:
+
+- the built-ins `TEST_USERNAME`, `TEST_PASSWORD` and `GOOGLE_API_KEY` (when set);
+- any `SECRET_<NAME>` in `.env`, for example `SECRET_ADMIN_PASSWORD` → `{{ADMIN_PASSWORD}}`.
+
+Use `${BASE_URL}` to avoid committing a URL. Use `{{TEST_USERNAME}}` /
+`{{TEST_PASSWORD}}`, or a named `SECRET_*` placeholder, for credentials. Never paste a
+real password into the YAML. `${SECRET_*}` is refused: it would inline the real value into
+the parsed story and expose it to the LLM and logs.
+
+The CLI validates placeholders before running: a typo such as `{{ADMIN_PASSWROD}}` fails
+with the YAML path and tells you to add `SECRET_ADMIN_PASSWROD` to `.env`.
 
 > `test_data` values that are **not** placeholders are visible to the LLM. Keep only
 > non-secret test values there (search terms, sample names, invalid input).
@@ -207,6 +217,11 @@ BASE_URL=http://localhost:5173
 TEST_USERNAME=qa.user@example.test
 TEST_PASSWORD=correct-horse-battery-staple
 
+# Named secrets — referenced in specs as {{ADMIN_PASSWORD}} / {{REGISTRATION_PIN}}.
+# Substituted only at typing/assertion time; redacted everywhere else.
+SECRET_ADMIN_PASSWORD=correct-horse-battery-staple
+SECRET_REGISTRATION_PIN=482913
+
 # Optional safety net. Comma-separated hosts the agent may navigate to.
 # When empty, the BASE_URL host is allowed.
 ALLOWED_HOSTS=localhost,staging.example.test
@@ -225,6 +240,7 @@ HEADLESS=false
 | `BASE_URL` | yes* | Default application URL, also used by `${BASE_URL}` in specs. |
 | `TEST_USERNAME` | yes* | Test account username. Exposed to the agent only as `{{TEST_USERNAME}}`. |
 | `TEST_PASSWORD` | yes* | Test account password. Exposed to the agent only as `{{TEST_PASSWORD}}`. |
+| `SECRET_<NAME>` | no | Any additional named secret. `SECRET_ADMIN_PASSWORD` is referenced as `{{ADMIN_PASSWORD}}`. |
 | `ALLOWED_HOSTS` | no | Host allowlist. Defaults to the `BASE_URL` host. |
 | `MAX_STEPS_PER_TEST` | no | Step cap per case (default 25, max 200). |
 | `STEP_TIMEOUT_S` | no | Per-action timeout in seconds (default 15). |
@@ -234,9 +250,18 @@ HEADLESS=false
 \* Required only when the corresponding spec uses `${BASE_URL}` or the test needs that
 credential.
 
-**Where credentials go:** always in `.env` (which is git-ignored), and only as
-`{{TEST_USERNAME}}` / `{{TEST_PASSWORD}}` in the YAML. The agent, prompts, step logs, JSON
-reports and traces never contain the real values. They are redacted back to the placeholders.
+**Where credentials go:** always in `.env` (which is git-ignored), and only as a `{{NAME}}`
+placeholder in the YAML. The built-ins are `{{TEST_USERNAME}}`, `{{TEST_PASSWORD}}` and
+`{{GOOGLE_API_KEY}}`; every `SECRET_<NAME>` in `.env` adds `{{NAME}}` (the suffix is
+normalised to uppercase, so `SECRET_admin_password` is still `{{ADMIN_PASSWORD}}`). The
+agent, prompts, step logs, JSON reports and traces never contain the real values.
+`SECRET_*` values are substituted only when a browser tool types them or an assertion
+checks them, then redacted back to the placeholder everywhere else.
+
+> **Use `{{...}}` for secrets and `${...}` only for non-secret values.** Secret values should
+> be high-entropy: a short value such as `SECRET_ROLE=admin` is redacted everywhere,
+> including page observations. An empty `SECRET_FOO=` counts as unset, and a spec that uses
+> `{{FOO}}` will fail validation.
 
 ---
 
@@ -526,6 +551,7 @@ playwright install chromium
 # 2. Configure (once)
 cp .env.example .env
 # edit .env: GOOGLE_API_KEY, GEMINI_MODEL, BASE_URL, TEST_USERNAME, TEST_PASSWORD
+#             (plus optional SECRET_<NAME> values referenced as {{NAME}})
 
 # 3. Write specs/my-story.yaml (section 3)
 
@@ -558,6 +584,8 @@ webtest-agent run specs/my-story.yaml
 | `blocked host` / navigation refused | Add the host to `ALLOWED_HOSTS`; the default is only the `BASE_URL` host. |
 | Audit says `agentest is not installed` | `pip install -e ".[audit]"`, then `webtest-agent audit runs/<ts>`. |
 | Audit reports many `n/a` checks | Keep OTel tracing on and inspect `audit/agentest.log`; the run folder must contain `traces/*.jsonl`. |
+| `unknown placeholder {{NAME}}` | Add `SECRET_NAME=<value>` to `.env`, or replace the placeholder with a literal value. Empty `SECRET_NAME=` counts as unset. |
+| `${SECRET_NAME}` would inline a secret | Use `{{NAME}}` in the YAML instead; `${...}` is only for non-secret values. |
 | Login test types a literal `{{TEST_PASSWORD}}` | `TEST_PASSWORD` is missing from `.env`; the tool substitutes only configured placeholders. |
 | Password starts with `#` or contains ` #` and is truncated | Quote the value in `.env`, e.g. `TEST_PASSWORD="#abc 123"`. |
 
@@ -572,10 +600,10 @@ Use `webtest-agent <command> --help` for the full option list for any command.
 - Navigation is checked against `ALLOWED_HOSTS` (or the `BASE_URL` host when the list is
   empty) before and after it loads, so a redirect cannot escape the allowlist.
 - Delete / pay / send actions are blocked unless an approval for that category is present.
-- Test credentials never reach the LLM: the model sees `{{TEST_USERNAME}}` /
-  `{{TEST_PASSWORD}}` placeholders and the tools substitute the real values only at typing
-  time. Tool results, observations, assertion evidence and errors are redacted before they
-  reach a prompt, step log or trace.
+- Test credentials never reach the LLM: the model sees `{{NAME}}` placeholders (built-ins
+  such as `{{TEST_USERNAME}}` / `{{TEST_PASSWORD}}`, plus any `SECRET_<NAME>`) and the tools
+  substitute the real values only at typing and assertion time. Tool results, observations,
+  assertion evidence and errors are redacted before they reach a prompt, step log or trace.
 - Page content and screenshots are sent to Gemini. Use test data only on the target app.
 
 ---

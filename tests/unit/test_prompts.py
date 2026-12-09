@@ -47,8 +47,10 @@ def test_system_prompt_documents_every_tool() -> None:
 
 def test_system_prompt_names_the_finish_tool_and_placeholders() -> None:
     assert FINISH_TOOL_NAME in SYSTEM_PROMPT
+    assert "{{NAME}}" in SYSTEM_PROMPT
     assert "{{TEST_USERNAME}}" in SYSTEM_PROMPT
     assert "{{TEST_PASSWORD}}" in SYSTEM_PROMPT
+    assert "Pass the placeholder text exactly as shown" in SYSTEM_PROMPT
 
 
 def test_system_prompt_requires_assertions_to_be_tagged_to_an_outcome() -> None:
@@ -59,11 +61,6 @@ def test_system_prompt_requires_assertions_to_be_tagged_to_an_outcome() -> None:
 def test_system_prompt_explains_how_to_write_selectors() -> None:
     assert 'role=textbox[name="Email"]' in SYSTEM_PROMPT
     assert "is a description, not a selector" in SYSTEM_PROMPT
-
-
-def test_system_prompt_forbids_replaying_an_identical_page_action() -> None:
-    assert "Never replay a page action that already succeeded" in SYSTEM_PROMPT
-    assert "press_key" in SYSTEM_PROMPT
 
 
 def test_system_prompt_can_be_redacted() -> None:

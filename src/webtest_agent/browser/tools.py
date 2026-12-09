@@ -21,7 +21,11 @@ from playwright.sync_api import Error as PlaywrightError
 
 from webtest_agent.browser.selectors import to_locator
 from webtest_agent.browser.session import BrowserSession, short_error
-from webtest_agent.safety.guardrails import Guardrails, GuardrailViolation
+from webtest_agent.safety.guardrails import (
+    ActionDeniedError,
+    Guardrails,
+    GuardrailViolation,
+)
 from webtest_agent.safety.redact import SecretRedactor
 
 WaitState = Literal["attached", "detached", "hidden", "visible"]
@@ -36,6 +40,7 @@ class ToolResult:
     error: str | None = None
     duration_ms: int = 0
     data: dict[str, Any] = field(default_factory=dict)
+    denied: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-serialisable view, stable enough for step logs."""
@@ -100,7 +105,12 @@ class BrowserTools:
 
     def _violation(self, error: GuardrailViolation) -> ToolResult:
         return self._scrub(
-            ToolResult(ok=False, url=self.session.current_url, error=str(error))
+            ToolResult(
+                ok=False,
+                url=self.session.current_url,
+                error=str(error),
+                denied=isinstance(error, ActionDeniedError),
+            )
         )
 
     def _guard_navigation(self, url: str) -> ToolResult | None:

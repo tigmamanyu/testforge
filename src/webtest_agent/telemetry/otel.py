@@ -270,6 +270,53 @@ class CaseTelemetry:
             span["status"] = {"code": STATUS_ERROR, "message": self._redact(error)[:200]}
         self._append(span, end)
 
+    def record_approval(
+        self,
+        *,
+        action: str,
+        granted: bool,
+        approver: str = "",
+        target: str = "",
+        policy_version: str = "",
+        reason: str = "",
+        kind: str = "",
+        purpose: str = "",
+        started_ns: int | None = None,
+        ended_ns: int | None = None,
+    ) -> None:
+        """Record one human approval decision as an ``agentest.approval`` span.
+
+        The span name and the attribute names are the contract agentest reads
+        (``agentest/standards/otel.py``); a grant must name an approver and every
+        decision must carry a ``policy_version``, or the standards audit fails
+        T3-002/T3-006. A denial is a normal decision, not an error, so the span
+        carries no error status.
+        """
+        start, end = self._window(started_ns, ended_ns, None)
+        attributes: dict[str, Any] = {
+            "agentest.approval.action": self._redact(action),
+            "agentest.approval.granted": bool(granted),
+            "agentest.approval.approver": self._redact(approver),
+            "agentest.approval.target": self._redact(target),
+            "agentest.approval.policy_version": self._redact(policy_version),
+            "agentest.approval.reason": self._redact(reason),
+            "agentest.approval.kind": self._redact(kind),
+            "agentest.approval.purpose": self._redact(purpose),
+        }
+        span: dict[str, Any] = {
+            "traceId": self.trace_id,
+            "spanId": _hex_id(
+                f"{self.trace_id}:approval:{end}:{len(self._spans)}", 16
+            ),
+            "parentSpanId": self.span_id,
+            "name": "agentest.approval",
+            "kind": SPAN_KIND_INTERNAL,
+            "startTimeUnixNano": str(start),
+            "endTimeUnixNano": str(end),
+            "attributes": _attributes(attributes),
+        }
+        self._append(span, end)
+
     def finish(
         self,
         *,

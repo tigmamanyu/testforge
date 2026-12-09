@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from webtest_agent.models import RunReport, StepResult, TestCase
+from webtest_agent.models import ApprovalRecord, RunReport, StepResult, TestCase
 from webtest_agent.safety.redact import SecretRedactor
 
 if TYPE_CHECKING:
@@ -110,11 +110,30 @@ class CaseArtifacts:
 
         The attempt number is included because a retry appends to the same
         file, so a reader can tell the two execution attempts apart.
+        ``record_type`` distinguishes a tool step from an approval decision,
+        which shares the file so the two stay in execution order.
         """
         payload = {
             "attempt": attempt,
+            "record_type": "step",
             **step.model_dump(mode="json"),
         }
+        self._append_record(payload)
+
+    def append_approval(self, record: ApprovalRecord, *, attempt: int = 1) -> None:
+        """Append one human approval decision to ``steps.jsonl``.
+
+        The record is already redacted by the guardrail; redaction runs again
+        as defence in depth. It never contains a raw argument value.
+        """
+        payload = {
+            "attempt": attempt,
+            "record_type": "approval",
+            **record.model_dump(mode="json"),
+        }
+        self._append_record(payload)
+
+    def _append_record(self, payload: dict[str, Any]) -> None:
         record = self.redactor.redact_data(payload)
         line = json.dumps(record, ensure_ascii=False, default=str)
         self.ensure_directory()

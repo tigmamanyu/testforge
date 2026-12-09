@@ -7,11 +7,18 @@ from datetime import UTC, datetime, timedelta
 
 from rich.console import Console
 
-from webtest_agent.models import RunReport, StepResult
+from webtest_agent.models import (
+    ApprovalRecord,
+    ApprovalScope,
+    ApprovalSource,
+    RunReport,
+    StepResult,
+)
 from webtest_agent.models import TestCase as CaseModel
 from webtest_agent.models import TestResult as ResultModel
 from webtest_agent.models import TestStatus as Status
 from webtest_agent.reporting.console import RunConsole, print_summary, render_summary
+from webtest_agent.safety.approval import APPROVAL_POLICY_VERSION
 from webtest_agent.safety.redact import PLACEHOLDER_PASSWORD, SecretRedactor
 
 
@@ -185,6 +192,95 @@ def test_print_summary_redacts_dynamic_text() -> None:
 
     assert "hunter2" not in output
     assert PLACEHOLDER_PASSWORD in output
+
+
+def test_on_approval_reports_the_scope_and_redacts_the_case() -> None:
+    console, stream = make_console()
+    view = RunConsole(
+        console=console,
+        redactor=SecretRedactor({PLACEHOLDER_PASSWORD: "hunter2"}),
+        use_live=False,
+    )
+
+    view.on_approval(
+        ApprovalRecord(
+            case_id="tc-hunter2",
+            step=3,
+            tool="click",
+            label="pay",
+            granted=True,
+            scope=ApprovalScope.CASE,
+            approver="human:cli",
+            source=ApprovalSource.PROMPT,
+            policy_version=APPROVAL_POLICY_VERSION,
+            target="click text=Place order",
+        )
+    )
+    view.on_approval(
+        ApprovalRecord(
+            case_id="tc-02",
+            step=4,
+            tool="click",
+            label="delete",
+            granted=False,
+            approver="human:cli",
+            source=ApprovalSource.PROMPT,
+            policy_version=APPROVAL_POLICY_VERSION,
+            target="click text=Delete account",
+        )
+    )
+    output = stream.getvalue()
+
+    assert "approved 'pay' case" in output
+    assert "denied 'delete'" in output
+    assert "step 3" in output and "step 4" in output
+    assert "hunter2" not in output
+    assert PLACEHOLDER_PASSWORD in output
+
+
+def test_render_summary_counts_approvals() -> None:
+    console, stream = make_console()
+    report = make_report()
+    report.results[0].approvals = [
+        ApprovalRecord(
+            case_id="tc-01-login",
+            step=1,
+            tool="click",
+            label="pay",
+            granted=True,
+            scope=ApprovalScope.ONCE,
+            approver="human:cli",
+            source=ApprovalSource.PROMPT,
+            policy_version=APPROVAL_POLICY_VERSION,
+            target="click text=Place order",
+        ),
+        ApprovalRecord(
+            case_id="tc-01-login",
+            step=2,
+            tool="click",
+            label="send",
+            granted=False,
+            approver="human:cli",
+            source=ApprovalSource.PROMPT,
+            policy_version=APPROVAL_POLICY_VERSION,
+            target="click text=Send",
+        ),
+    ]
+
+    assert report.approval_summary() == {
+        "requested": 2,
+        "granted": 1,
+        "denied": 1,
+        "once": 1,
+        "case": 0,
+        "run": 0,
+    }
+    console.print(render_summary(report))
+    output = stream.getvalue()
+
+    assert "2 requested" in output
+    assert "1 granted" in output
+    assert "1 denied" in output
 
 
 def test_run_console_validates_its_options() -> None:

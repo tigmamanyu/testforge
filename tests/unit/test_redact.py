@@ -136,3 +136,18 @@ def test_from_settings_uses_credentials_and_the_api_key() -> None:
     assert PLACEHOLDER_API_KEY in redacted
     assert PLACEHOLDER_USERNAME in redacted
     assert PLACEHOLDER_PASSWORD in redacted
+
+
+def test_from_settings_registers_extra_secrets() -> None:
+    settings = Settings(extra_secrets={"ADMIN_PASSWORD": SecretStr("s3cret-value")})
+    redactor = SecretRedactor.from_settings(settings)
+
+    assert redactor.substitute("{{ADMIN_PASSWORD}}") == "s3cret-value"
+    assert redactor.redact("password=s3cret-value") == "password={{ADMIN_PASSWORD}}"
+    assert "ADMIN_PASSWORD" in redactor.placeholder_names
+
+
+def test_placeholder_names_returns_bare_sorted_names() -> None:
+    redactor = SecretRedactor({"{{TEST_PASSWORD}}": "one", "{{ADMIN_PIN}}": "two"})
+
+    assert redactor.placeholder_names == ("ADMIN_PIN", "TEST_PASSWORD")

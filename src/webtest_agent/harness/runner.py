@@ -23,7 +23,7 @@ The two verdicts stay apart: this module returns a :class:`RunReport` whose
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -40,6 +40,7 @@ from webtest_agent.browser.session import (
 from webtest_agent.config import ConfigError, Settings, get_settings
 from webtest_agent.harness.artifacts import CaseArtifacts, RunArtifacts
 from webtest_agent.models import (
+    ApprovalRecord,
     RunReport,
     StepResult,
     Story,
@@ -48,12 +49,14 @@ from webtest_agent.models import (
     TestStatus,
     utcnow,
 )
+from webtest_agent.safety.approval import ApprovalLedger, Approver, RunAbortedError
 from webtest_agent.safety.guardrails import Guardrails
 from webtest_agent.safety.redact import SecretRedactor
 from webtest_agent.telemetry.otel import TelemetryRecorder
 
 StepListener = Callable[[str, StepResult], None]
 CaseListener = Callable[[TestResult], None]
+ApprovalListener = Callable[[ApprovalRecord], None]
 ModelFactory = Callable[[], ToolCallingModel]
 
 DEFAULT_MAX_ATTEMPTS: Final = 2
@@ -69,6 +72,7 @@ NON_RETRYABLE_ERROR_MARKERS: Final[tuple[str, ...]] = (
     "gemini_model is not set",
     "no allowed hosts configured",
     "at least one allowed host",
+    "aborted by human",
 )
 
 
@@ -91,6 +95,7 @@ class AttemptOutcome:
     status: TestStatus
     reason: str
     steps: tuple[StepResult, ...] = ()
+    approvals: tuple[ApprovalRecord, ...] = ()
     error: str | None = None
     duration_ms: int = 0
 
@@ -117,8 +122,11 @@ class TestRunner:
         manager: BrowserManager | None = None,
         on_step: StepListener | None = None,
         on_case: CaseListener | None = None,
+        on_approval: ApprovalListener | None = None,
         redactor: SecretRedactor | None = None,
         telemetry: TelemetryRecorder | None = None,
+        approver: Approver | None = None,
+        approvals: Iterable[str] = (),
     ) -> None:
         if max_attempts < 1:
             raise HarnessConfigError("max_attempts must be at least 1")
@@ -140,10 +148,20 @@ class TestRunner:
         self.headless = settings.headless if headless is None else headless
         self.on_step = on_step
         self.on_case = on_case
+        self.on_approval = on_approval
         self.redactor = redactor or artifacts.redactor
         self.telemetry = telemetry or TelemetryRecorder(
             artifacts.traces_dir, redactor=self.redactor
         )
+        # No approver and no pre-approval means no HITL channel: guardrails keep
+        # their original fail-closed behaviour and no approval record is written.
+        preapproved = tuple(approvals)
+        self.ledger = (
+            ApprovalLedger(approver=approver, approvals=preapproved)
+            if approver is not None or preapproved
+            else None
+        )
+        self._aborted = False
         self._manager = manager
         self._owns_manager = manager is None
 
@@ -163,12 +181,24 @@ class TestRunner:
             model=self.settings.gemini_model,
         )
         try:
-            for case in cases:
+            for index, case in enumerate(cases):
                 result = self.run_case(case)
                 report.results.append(result)
                 # Keep a readable partial report even if a later case kills the run.
                 self.artifacts.write_results(report)
                 self._notify_case(result)
+                if self._aborted:
+                    for remaining in cases[index + 1 :]:
+                        report.results.append(
+                            TestResult(
+                                case_id=remaining.id,
+                                title=remaining.title,
+                                status=TestStatus.ERROR,
+                                reason="aborted by human; case not run",
+                                error="aborted by human; case not run",
+                            )
+                        )
+                    break
         finally:
             self.close()
             report.finished_at = utcnow()
@@ -180,6 +210,12 @@ class TestRunner:
         started_at = utcnow()
         started = time.perf_counter()
         case_artifacts = self.artifacts.case(case.id)
+        if self.ledger is not None:
+            self.ledger.begin_case(case.id)
+        # Every approval for this case is in the ledger, including one recorded
+        # just before an abort (whose attempt outcome never returns). Slice from
+        # the case start so a retry does not hide the first attempt's decisions.
+        record_start = len(self.ledger.records) if self.ledger is not None else 0
         attempts_used = 0
         outcome = AttemptOutcome(
             status=TestStatus.ERROR,
@@ -189,7 +225,16 @@ class TestRunner:
 
         for attempt in range(1, self.max_attempts + 1):
             attempts_used = attempt
-            outcome = self._execute_attempt(case, case_artifacts, attempt)
+            try:
+                outcome = self._execute_attempt(case, case_artifacts, attempt)
+            except RunAbortedError:
+                self._aborted = True
+                outcome = AttemptOutcome(
+                    status=TestStatus.ERROR,
+                    reason="aborted by human",
+                    error="aborted by human",
+                )
+                break
             if not outcome.retryable:
                 break
 
@@ -197,6 +242,12 @@ class TestRunner:
         if outcome.status is TestStatus.ERROR and attempts_used > 1:
             reason = f"{reason} (after {attempts_used} attempts)"
             error = reason
+
+        approvals = (
+            list(self.ledger.records[record_start:])
+            if self.ledger is not None
+            else list(outcome.approvals)
+        )
 
         return TestResult(
             case_id=case.id,
@@ -207,6 +258,7 @@ class TestRunner:
             finished_at=utcnow(),
             duration_ms=round((time.perf_counter() - started) * 1000),
             steps=list(outcome.steps),
+            approvals=approvals,
             artifacts_dir=str(case_artifacts.directory),
             error=error,
             attempts=attempts_used,
@@ -232,6 +284,9 @@ class TestRunner:
     ) -> AttemptOutcome:
         """Run one attempt, including browser lifecycle and artifact capture."""
         started = time.perf_counter()
+        approvals: list[ApprovalRecord] = []
+        if self.ledger is not None:
+            self.ledger.begin_attempt()
 
         def elapsed() -> int:
             return round((time.perf_counter() - started) * 1000)
@@ -291,6 +346,28 @@ class TestRunner:
             attempt=attempt,
             conversation_id=f"{self.artifacts.run_id}/{case.id}",
         )
+
+        def record_approval(record: ApprovalRecord) -> None:
+            approvals.append(record)
+            artifacts.append_approval(record, attempt=attempt)
+            telemetry.record_approval(
+                action=record.tool,
+                granted=record.granted,
+                approver=record.approver,
+                target=record.target,
+                policy_version=record.policy_version,
+                reason=record.reason,
+                kind="step_up",
+            )
+            if self.on_approval is None:
+                return
+            try:
+                self.on_approval(record)
+            except Exception:  # a console listener must not break a test
+                pass
+
+        if self.ledger is not None:
+            self.ledger.on_record = record_approval
         try:
             result = run_test_case(
                 case,
@@ -308,17 +385,33 @@ class TestRunner:
                 status=result.status,
                 reason=result.reason,
                 steps=result.steps,
+                approvals=tuple(approvals),
                 error=result.reason if result.status is TestStatus.ERROR else None,
                 duration_ms=result.duration_ms if result.duration_ms is not None else elapsed(),
             )
+        except RunAbortedError:
+            outcome = AttemptOutcome(
+                status=TestStatus.ERROR,
+                reason="aborted by human",
+                error="aborted by human",
+                approvals=tuple(approvals),
+                duration_ms=elapsed(),
+            )
+            raise
         except Exception as error:  # a browser/tool crash is infrastructure noise
             message = self.redactor.redact(
                 f"the harness could not run the case: {short_error(error)}"
             )
             outcome = AttemptOutcome(
-                status=TestStatus.ERROR, reason=message, error=message, duration_ms=elapsed()
+                status=TestStatus.ERROR,
+                reason=message,
+                error=message,
+                approvals=tuple(approvals),
+                duration_ms=elapsed(),
             )
         finally:
+            if self.ledger is not None:
+                self.ledger.on_record = None
             try:
                 if outcome.status is not TestStatus.PASS:
                     artifacts.capture_screenshot(session, attempt=attempt)
@@ -336,6 +429,7 @@ class TestRunner:
             status=outcome.status,
             reason=outcome.reason,
             steps=outcome.steps,
+            approvals=tuple(approvals),
             error=outcome.error,
             duration_ms=outcome.duration_ms or elapsed(),
         )
@@ -354,6 +448,7 @@ class TestRunner:
             max_steps=self.settings.max_steps_per_test,
             run_timeout_s=self.case_timeout_s,
             redactor=self.redactor,
+            ledger=self.ledger,
         )
 
     def _manager_for_run(self) -> BrowserManager:
@@ -415,8 +510,11 @@ def run_cases(
     manager: BrowserManager | None = None,
     on_step: StepListener | None = None,
     on_case: CaseListener | None = None,
+    on_approval: ApprovalListener | None = None,
     redactor: SecretRedactor | None = None,
     telemetry: TelemetryRecorder | None = None,
+    approver: Approver | None = None,
+    approvals: Iterable[str] = (),
 ) -> RunReport:
     """Run approved cases sequentially and return the app verdict.
 
@@ -477,8 +575,11 @@ def run_cases(
         manager=manager,
         on_step=on_step,
         on_case=on_case,
+        on_approval=on_approval,
         redactor=resolved_redactor,
         telemetry=telemetry,
+        approver=approver,
+        approvals=approvals,
     )
     try:
         return runner.run(cases)

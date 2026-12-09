@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,7 @@ from webtest_agent.agent.llm import (
     LLMConfigError,
     build_chat_model,
 )
-from webtest_agent.config import ConfigError, Settings
+from webtest_agent.config import SECRET_ENV_PREFIX, ConfigError, Settings
 
 API_KEY = "fake-api-key-for-tests"
 
@@ -22,6 +23,8 @@ def isolated_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Run in an empty directory with no Gemini env vars set."""
     monkeypatch.chdir(tmp_path)
     for key in ("GOOGLE_API_KEY", "GEMINI_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    for key in [name for name in os.environ if name.startswith(SECRET_ENV_PREFIX)]:
         monkeypatch.delenv(key, raising=False)
     return tmp_path
 

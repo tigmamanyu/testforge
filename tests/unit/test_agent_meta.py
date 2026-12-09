@@ -58,6 +58,21 @@ def test_tool_schemas_match_the_graph_arguments() -> None:
         assert tool["description"]
 
 
+def test_governance_extension_declares_the_approval_capability() -> None:
+    from agentest.standards.metadata import load as load_agent
+    from agentest.standards.metadata import validate
+
+    agent = load_agent(META_DIR)
+
+    assert validate(agent) == []
+    assert agent.gov["capabilities"]["approval"] is True
+    # The gate is content-based, so no whole tool is unconditionally required
+    # to be approved; T2-004/T2-012 then find nothing to flag.
+    assert agent.gov["approval"]["required"] == []
+    # click stays a non-destructive MCP tool: the governance facts carry the gate.
+    assert agent.tools["click"]["annotations"]["destructiveHint"] is False
+
+
 def test_every_tool_publishes_mcp_annotations() -> None:
     payload = load("tools.json")
 

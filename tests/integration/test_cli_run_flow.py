@@ -138,7 +138,7 @@ def test_cli_run_produces_json_and_junit_with_real_browser_artifacts(
     )
 
     monkeypatch.setattr(cli, "get_settings", lambda: settings)
-    monkeypatch.setattr(cli, "load_spec", lambda path: story)
+    monkeypatch.setattr(cli, "load_spec", lambda path, **kwargs: story)
 
     model = ScriptedModel(login_responses())
 

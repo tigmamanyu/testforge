@@ -36,20 +36,27 @@ def test_loads_the_sample_spec() -> None:
     assert story.id == "login-smoke"
     assert story.title == "Registered user can log in"
     assert story.base_url == "http://localhost:5173"
-    assert [criterion.id for criterion in story.acceptance_criteria] == ["ac-1", "ac-2", "ac-3"]
+    assert [criterion.id for criterion in story.acceptance_criteria] == ["ac-1", "ac-2"]
     assert story.tags == ["smoke", "auth"]
-    assert story.start_path == "/login"
+    assert story.start_path == "http://localhost:5173/login"
     assert story.preconditions == [
-        "Test user already exists and is logged out",
-        "Login form is on /login (no modal)",
+        "Test user is not logged in and has a valid account with email "
+        "`{{TEST_USERNAME}}` and password `{{TEST_PASSWORD}}`.",
+        "Login form is on `http://localhost:5173/login` (no modal)",
     ]
     assert story.acceptance_criteria[0].expect is not None
-    assert story.acceptance_criteria[0].expect.url_path == "/dashboard"
+    assert story.acceptance_criteria[0].expect.url_path == "http://localhost:5173/"
     assert story.acceptance_criteria[1].expect is not None
-    assert story.acceptance_criteria[1].expect.text_visible == "{{TEST_USERNAME}}"
-    assert story.hints.known_routes == {"login": "/login", "dashboard": "/dashboard"}
+    assert story.acceptance_criteria[1].expect.url_path == "http://localhost:5173/login"
+    assert (
+        story.acceptance_criteria[1].expect.text_visible == "Invalid email or password"
+    )
+    assert story.hints.known_routes == {
+        "login": "http://localhost:5173/login",
+        "home": "http://localhost:5173/",
+    }
     assert story.hints.out_of_scope == ["sign-up, forgot-password, social login"]
-    assert story.limits.max_steps == 12
+    assert story.limits.max_steps == 20
     assert story.start_url() == "http://localhost:5173/login"
 
 
@@ -68,6 +75,85 @@ def test_test_data_placeholders_are_preserved_verbatim() -> None:
     assert story.test_data["invalid_password"] == "not-the-password-1!"
     assert "real-secret" not in story.model_dump_json()
     assert "real-user@example.com" not in story.model_dump_json()
+
+
+def test_known_placeholders_are_accepted() -> None:
+    text = spec_yaml() + 'test_data:\n  admin_password: "{{ADMIN_PASSWORD}}"\n'
+
+    story = load_spec_text(
+        text,
+        env={},
+        known_placeholders={"ADMIN_PASSWORD", "TEST_USERNAME"},
+    )
+
+    assert story.test_data["admin_password"] == "{{ADMIN_PASSWORD}}"
+
+
+def test_known_placeholder_in_acceptance_criterion_is_accepted() -> None:
+    text = spec_yaml(
+        acceptance_criteria=(
+            "  - id: ac-1\n"
+            "    criterion: The registration PIN is shown.\n"
+            "    expect:\n"
+            '      text_visible: "{{REGISTRATION_PIN}}"'
+        )
+    )
+
+    story = load_spec_text(
+        text,
+        env={},
+        known_placeholders={"REGISTRATION_PIN"},
+    )
+
+    assert story.acceptance_criteria[0].expect is not None
+    assert story.acceptance_criteria[0].expect.text_visible == "{{REGISTRATION_PIN}}"
+
+
+def test_unknown_placeholder_reports_the_path_and_the_fix() -> None:
+    text = spec_yaml() + 'test_data:\n  admin_password: "{{ADMIN_PASSWROD}}"\n'
+
+    with pytest.raises(SpecError) as excinfo:
+        load_spec_text(text, env={}, known_placeholders={"ADMIN_PASSWORD"})
+
+    message = str(excinfo.value)
+    assert "test_data.admin_password" in message
+    assert "{{ADMIN_PASSWROD}}" in message
+    assert "SECRET_ADMIN_PASSWROD" in message
+
+
+def test_unknown_placeholder_in_expectation_reports_the_path() -> None:
+    text = spec_yaml(
+        acceptance_criteria=(
+            "  - id: ac-1\n"
+            "    criterion: The registration PIN is shown.\n"
+            "    expect:\n"
+            '      text_visible: "{{PIN_TYPO}}"'
+        )
+    )
+
+    with pytest.raises(SpecError) as excinfo:
+        load_spec_text(text, env={}, known_placeholders={"REGISTRATION_PIN"})
+
+    assert "acceptance_criteria[0].expect.text_visible" in str(excinfo.value)
+
+
+def test_placeholder_validation_is_skipped_without_known_placeholders() -> None:
+    text = spec_yaml() + 'test_data:\n  admin_password: "{{ADMIN_PASSWROD}}"\n'
+
+    story = load_spec_text(text, env={})
+
+    assert story.test_data["admin_password"] == "{{ADMIN_PASSWROD}}"
+
+
+def test_secret_environment_references_are_refused() -> None:
+    text = spec_yaml() + "test_data:\n  pin: ${SECRET_REGISTRATION_PIN}\n"
+
+    with pytest.raises(SpecError) as excinfo:
+        load_spec_text(text, env={"SECRET_REGISTRATION_PIN": "4821"})
+
+    message = str(excinfo.value)
+    assert "test_data.pin" in message
+    assert "{{REGISTRATION_PIN}}" in message
 
 
 def test_expands_environment_references() -> None:

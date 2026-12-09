@@ -21,6 +21,12 @@ from webtest_agent.browser.assertions import Assertions
 from webtest_agent.browser.observe import PageObserver
 from webtest_agent.browser.session import BrowserSession
 from webtest_agent.browser.tools import BrowserTools
+from webtest_agent.models import ApprovalScope
+from webtest_agent.safety.approval import (
+    ApprovalDecision,
+    ApprovalLedger,
+    ApprovalRequest,
+)
 from webtest_agent.safety.guardrails import Guardrails
 from webtest_agent.safety.redact import (
     PLACEHOLDER_PASSWORD,
@@ -36,6 +42,18 @@ def _guardrails_for(fixture_base_url: str) -> Guardrails:
 
 
 SITE_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "site"
+
+
+class _ScriptedApprover:
+    """Return scripted decisions and keep the requests it was shown."""
+
+    def __init__(self, *decisions: ApprovalDecision) -> None:
+        self.decisions = list(decisions)
+        self.requests: list[ApprovalRequest] = []
+
+    def decide(self, request: ApprovalRequest) -> ApprovalDecision:
+        self.requests.append(request)
+        return self.decisions.pop(0)
 
 
 class _RedirectingSite(SimpleHTTPRequestHandler):
@@ -139,6 +157,55 @@ def test_destructive_click_is_blocked(
     assert result.ok is False
     assert result.error is not None and "delete" in result.error.lower()
     assert browser_session.page.is_visible("#action") is True
+
+
+def test_an_approved_destructive_click_runs_after_one_prompt(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    approver = _ScriptedApprover(ApprovalDecision(True, ApprovalScope.RUN))
+    ledger = ApprovalLedger(approver=approver)
+    tools = BrowserTools(
+        browser_session,
+        guardrails=Guardrails(
+            [urlsplit(fixture_base_url).netloc], ledger=ledger
+        ),
+    )
+    tools.navigate("/index.html")
+    browser_session.page.set_content('<button id="action">Delete account</button>')
+
+    result = tools.click("#action")
+
+    assert result.ok is True
+    assert result.denied is False
+    assert len(approver.requests) == 1
+    assert approver.requests[0].label == "delete"
+    assert approver.requests[0].step == ledger.records[0].step
+    assert [record.granted for record in ledger.records] == [True]
+    assert ledger.records[0].scope is ApprovalScope.RUN
+
+
+def test_a_denied_destructive_click_is_refused_and_reports_denial(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    approver = _ScriptedApprover(ApprovalDecision(False))
+    ledger = ApprovalLedger(approver=approver)
+    tools = BrowserTools(
+        browser_session,
+        guardrails=Guardrails(
+            [urlsplit(fixture_base_url).netloc], ledger=ledger
+        ),
+    )
+    tools.navigate("/index.html")
+    browser_session.page.set_content('<button id="action">Delete account</button>')
+
+    result = tools.click("#action")
+
+    assert result.ok is False
+    assert result.denied is True
+    assert "denied by human" in (result.error or "")
+    assert browser_session.page.is_visible("#action") is True
+    assert ledger.records[0].granted is False
+    assert ledger.records[0].tool == "click"
 
 
 def test_placeholder_values_are_substituted_before_typing(

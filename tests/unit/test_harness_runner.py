@@ -21,10 +21,18 @@ from webtest_agent.harness.runner import (
     run_cases,
 )
 from webtest_agent.harness.runner import TestRunner as Runner
-from webtest_agent.models import RunReport, StepResult, Story
+from webtest_agent.models import (
+    ApprovalRecord,
+    ApprovalScope,
+    ApprovalSource,
+    RunReport,
+    StepResult,
+    Story,
+)
 from webtest_agent.models import TestCase as CaseModel
 from webtest_agent.models import TestResult as ResultModel
 from webtest_agent.models import TestStatus as Status
+from webtest_agent.safety.approval import APPROVAL_POLICY_VERSION, RunAbortedError
 
 
 def make_settings(**overrides: object) -> Settings:
@@ -95,6 +103,7 @@ def finish_step() -> StepResult:
         ("run time limit exceeded: 10.0s elapsed", False),
         ("GOOGLE_API_KEY is not set", False),
         ("No allowed hosts configured.", False),
+        ("aborted by human", False),
     ],
 )
 def test_only_infrastructure_errors_are_retryable(
@@ -211,6 +220,66 @@ def test_a_persistent_error_reports_the_attempt_count(
     assert result.status is Status.ERROR
     assert result.attempts == 2
     assert "after 2 attempts" in (result.reason or "")
+
+
+def test_an_abort_stops_the_run_and_marks_the_remaining_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def fake_attempt(
+        self: Runner, case: CaseModel, artifacts: object, attempt: int
+    ) -> AttemptOutcome:
+        calls.append(case.id)
+        if case.id == "tc-2":
+            raise RunAbortedError("aborted by the human operator")
+        return AttemptOutcome(status=Status.PASS, reason="ok")
+
+    monkeypatch.setattr(Runner, "_execute_attempt", fake_attempt)
+    runner, _ = make_runner(tmp_path)
+
+    report = runner.run([make_case("tc-1"), make_case("tc-2"), make_case("tc-3")])
+
+    assert calls == ["tc-1", "tc-2"]
+    assert [result.status for result in report.results] == [
+        Status.PASS,
+        Status.ERROR,
+        Status.ERROR,
+    ]
+    assert report.results[1].reason == "aborted by human"
+    assert report.results[2].reason == "aborted by human; case not run"
+    assert "aborted by human" in (report.results[1].error or "")
+
+
+def test_approvals_are_carried_on_the_case_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = ApprovalRecord(
+        case_id="tc-1",
+        step=1,
+        tool="click",
+        label="pay",
+        granted=True,
+        scope=ApprovalScope.ONCE,
+        approver="human:cli",
+        source=ApprovalSource.PROMPT,
+        policy_version=APPROVAL_POLICY_VERSION,
+        target="click text=Place order",
+    )
+
+    def fake_attempt(
+        self: Runner, case: CaseModel, artifacts: object, attempt: int
+    ) -> AttemptOutcome:
+        return AttemptOutcome(
+            status=Status.PASS, reason="ok", approvals=(record,)
+        )
+
+    monkeypatch.setattr(Runner, "_execute_attempt", fake_attempt)
+    runner, _ = make_runner(tmp_path)
+
+    result = runner.run([make_case()]).results[0]
+
+    assert result.approvals == [record]
 
 
 def test_run_writes_cases_and_results_and_notifies_the_callback(

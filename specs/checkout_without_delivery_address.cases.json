@@ -1,0 +1,81 @@
+{
+  "spec_id": "checkout-without-delivery-address",
+  "title": "Order is rejected when the delivery address step is skipped",
+  "base_url": "http://192.168.0.135:8080",
+  "model": "gemini-3.5-flash-lite",
+  "generated_count": 3,
+  "approved_count": 3,
+  "dropped_count": 0,
+  "dropped_case_ids": [],
+  "edited_case_ids": [],
+  "cases": [
+    {
+      "id": "tc-01-order-placement-rejection-when-skipping",
+      "title": "Order placement rejection when skipping delivery address step",
+      "goal": "Verify that attempting to place an order without selecting a delivery address by navigating directly to the payment page results in a rejection message.",
+      "preconditions": [
+        "A normal user account is registered",
+        "The user's cart contains at least one product",
+        "No delivery address is selected"
+      ],
+      "expected": [
+        "The URL is http://192.168.0.135:8080/checkout/payment",
+        "Delivery address is missing. Please select your address again."
+      ],
+      "data": {
+        "email": "{{TEST_USERNAME}}",
+        "password": "{{TEST_PASSWORD}}"
+      },
+      "tags": [
+        "checkout",
+        "validation",
+        "negative"
+      ]
+    },
+    {
+      "id": "tc-02-verify-cart-is-not-empty-before-checkout",
+      "title": "Verify cart is not empty before checkout",
+      "goal": "Confirm the user can view the cart page and see that items are present prior to checkout.",
+      "preconditions": [
+        "A normal user account is registered",
+        "The user's cart contains at least one product"
+      ],
+      "expected": [
+        "The URL is http://192.168.0.135:8080/cart"
+      ],
+      "data": {
+        "email": "{{TEST_USERNAME}}",
+        "password": "{{TEST_PASSWORD}}"
+      },
+      "tags": [
+        "checkout",
+        "validation",
+        "negative",
+        "positive",
+        "cart"
+      ]
+    },
+    {
+      "id": "tc-03-boundary-check-for-missing-delivery-addr",
+      "title": "Boundary check for missing delivery address on direct payment URL access",
+      "goal": "Ensure that bypassing the address selection boundary condition still enforces address validation at payment submission.",
+      "preconditions": [
+        "A normal user account is registered",
+        "The user's cart contains at least one product"
+      ],
+      "expected": [
+        "Delivery address is missing. Please select your address again."
+      ],
+      "data": {
+        "email": "{{TEST_USERNAME}}",
+        "password": "{{TEST_PASSWORD}}"
+      },
+      "tags": [
+        "checkout",
+        "validation",
+        "negative",
+        "boundary"
+      ]
+    }
+  ]
+}

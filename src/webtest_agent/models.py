@@ -241,6 +241,59 @@ class StepResult(Step):
     duration_ms: int | None = Field(default=None, ge=0)
 
 
+class ApprovalScope(StrEnum):
+    """How long a human approval lasts."""
+
+    ONCE = "once"
+    CASE = "case"
+    RUN = "run"
+
+
+class ApprovalSource(StrEnum):
+    """Where an approval decision came from.
+
+    Only a human can produce a granted decision: the console prompt, the
+    ``--approve`` flag, or (fail-closed) the non-interactive denier. Nothing
+    derived from a story, a generated case or the model output may set these.
+    """
+
+    PROMPT = "prompt"
+    PREAPPROVAL = "preapproval"
+    NON_INTERACTIVE = "non_interactive"
+
+
+class ApprovalRecord(_Model):
+    """One human decision about a blocked action category.
+
+    Persisted as a ``record_type: "approval"`` row in ``steps.jsonl`` and
+    emitted as an ``agentest.approval`` span. ``target`` is the redacted action
+    text the pattern matched, which is what makes the audit traceable without
+    exposing an argument value.
+    """
+
+    case_id: str = ""
+    step: int = Field(ge=0)
+    tool: NonEmptyStr
+    label: NonEmptyStr
+    granted: bool
+    scope: ApprovalScope | None = None
+    approver: str = ""
+    reason: str = ""
+    source: ApprovalSource
+    policy_version: NonEmptyStr
+    target: str = ""
+    timestamp: datetime = Field(default_factory=utcnow)
+
+    @model_validator(mode="after")
+    def _denied_has_no_scope(self) -> Self:
+        if self.granted and self.scope is None:
+            raise ValueError("a granted approval needs a scope")
+        if not self.granted and self.scope is not None:
+            raise ValueError("a denied approval cannot carry a scope")
+        return self
+
+
+
 class TestStatus(StrEnum):
     """Final classification of a test case."""
 
@@ -260,6 +313,7 @@ class TestResult(_Model):
     finished_at: datetime | None = None
     duration_ms: int | None = Field(default=None, ge=0)
     steps: list[StepResult] = Field(default_factory=list)
+    approvals: list[ApprovalRecord] = Field(default_factory=list)
     artifacts_dir: str | None = None
     error: str | None = None
     attempts: int = Field(default=1, ge=1)
@@ -352,4 +406,33 @@ class RunReport(_Model):
             "passed": self.passed_count,
             "failed": self.failed_count,
             "errors": self.error_count,
+        }
+
+    def approval_summary(self) -> dict[str, int]:
+        """Count human approval decisions across every case.
+
+        ``requested`` is the number of recorded decisions (one per prompt or
+        pre-approval), so it always equals ``granted + denied``.
+        """
+        records = [record for result in self.results for record in result.approvals]
+        granted = sum(1 for record in records if record.granted)
+        return {
+            "requested": len(records),
+            "granted": granted,
+            "denied": len(records) - granted,
+            "once": sum(
+                1
+                for record in records
+                if record.granted and record.scope is ApprovalScope.ONCE
+            ),
+            "case": sum(
+                1
+                for record in records
+                if record.granted and record.scope is ApprovalScope.CASE
+            ),
+            "run": sum(
+                1
+                for record in records
+                if record.granted and record.scope is ApprovalScope.RUN
+            ),
         }

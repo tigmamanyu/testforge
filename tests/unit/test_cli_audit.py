@@ -170,7 +170,7 @@ def test_run_attaches_audit_after_the_app_report(
     )
     story = make_story()
     monkeypatch.setattr(cli, "get_settings", make_settings)
-    monkeypatch.setattr(cli, "load_spec", lambda path: story)
+    monkeypatch.setattr(cli, "load_spec", lambda path, **kwargs: story)
     audit_calls: list[Path] = []
 
     def fake_run_cases(cases: Any, **kwargs: Any) -> RunReport:
@@ -230,7 +230,7 @@ def test_run_can_skip_the_audit(
     )
     story = make_story()
     monkeypatch.setattr(cli, "get_settings", make_settings)
-    monkeypatch.setattr(cli, "load_spec", lambda path: story)
+    monkeypatch.setattr(cli, "load_spec", lambda path, **kwargs: story)
 
     def fake_run_cases(cases: Any, **kwargs: Any) -> RunReport:
         artifacts = kwargs["artifacts"]
@@ -286,7 +286,7 @@ def test_a_failed_audit_does_not_change_the_app_verdict(
     )
     story = make_story()
     monkeypatch.setattr(cli, "get_settings", make_settings)
-    monkeypatch.setattr(cli, "load_spec", lambda path: story)
+    monkeypatch.setattr(cli, "load_spec", lambda path, **kwargs: story)
 
     def fake_run_cases(cases: Any, **kwargs: Any) -> RunReport:
         artifacts = kwargs["artifacts"]

@@ -7,6 +7,7 @@ import pytest
 from webtest_agent.browser.assertions import Assertions
 from webtest_agent.browser.session import BrowserSession
 from webtest_agent.browser.tools import BrowserTools
+from webtest_agent.safety.redact import SecretRedactor
 
 pytestmark = pytest.mark.integration
 
@@ -87,6 +88,35 @@ def test_assert_visible_accepts_any_visible_match(browser_session: BrowserSessio
     assert assertions.assert_not_visible(".item").passed is False
 
 
+def test_assert_url_substitutes_placeholder_expected(
+    browser_session: BrowserSession,
+) -> None:
+    redactor = SecretRedactor({"{{REGISTRATION_PIN}}": "4821"})
+    tools = BrowserTools(browser_session, redactor=redactor)
+    assertions = Assertions(browser_session, redactor=redactor)
+    tools.navigate("/dashboard.html?pin=4821&role=admin")
+
+    result = assertions.assert_url("{{REGISTRATION_PIN}}")
+
+    assert result.passed is True
+    assert "4821" not in result.evidence
+    assert "{{REGISTRATION_PIN}}" in result.evidence
+
+
+def test_assert_text_substitutes_placeholder_expected(
+    browser_session: BrowserSession,
+) -> None:
+    browser_session.page.set_content("<div id='status'>Approved with pin 4821</div>")
+    redactor = SecretRedactor({"{{REGISTRATION_PIN}}": "4821"})
+    assertions = Assertions(browser_session, redactor=redactor)
+
+    result = assertions.assert_text("#status", "{{REGISTRATION_PIN}}")
+
+    assert result.passed is True
+    assert "4821" not in result.evidence
+    assert "{{REGISTRATION_PIN}}" in result.evidence
+
+
 def test_assert_text_contains_equals_and_regex(browser_session: BrowserSession) -> None:
     tools = BrowserTools(browser_session)
     assertions = Assertions(browser_session)
@@ -130,6 +160,61 @@ def test_assert_count(browser_session: BrowserSession) -> None:
     assert failed.passed is False
     assert failed.error is None
     assert "found 1" in failed.evidence
+
+
+def test_assert_checked_reports_checked_state(browser_session: BrowserSession) -> None:
+    tools = BrowserTools(browser_session)
+    assertions = Assertions(browser_session)
+    tools.navigate("/login.html")
+
+    unchecked = assertions.assert_checked("#remember", expected=False)
+    assert unchecked.passed is True
+    assert unchecked.error is None
+
+    failed = assertions.assert_checked("#remember")
+    assert failed.passed is False
+    assert failed.error is None
+    assert "0 of 1" in failed.evidence
+
+    tools.click("#remember")
+
+    assert assertions.assert_checked("#remember").passed is True
+    assert assertions.assert_checked('checkbox "Remember me"').passed is True
+    now_checked = assertions.assert_checked("#remember", expected=False)
+    assert now_checked.passed is False
+    assert now_checked.error is None
+
+
+def test_assert_checked_reports_non_checkable_and_missing_selectors(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions = Assertions(browser_session)
+    tools.navigate("/login.html")
+
+    non_checkable = assertions.assert_checked("#username")
+    assert non_checkable.passed is False
+    assert non_checkable.error is not None
+    assert "not match a checkbox or radio" in non_checkable.error
+
+    missing = assertions.assert_checked("#missing")
+    assert missing.passed is False
+    assert missing.error is None
+    assert "no element matches" in missing.evidence
+
+
+def test_assert_checked_polls_for_late_state(browser_session: BrowserSession) -> None:
+    page = browser_session.page
+    page.set_content("<input id='agree' type='checkbox' />")
+    page.evaluate(
+        "setTimeout(() => { document.getElementById('agree').checked = true; }, 100)"
+    )
+    assertions = Assertions(browser_session)
+
+    result = assertions.assert_checked("#agree", timeout_ms=2000)
+
+    assert result.passed is True
+    assert result.duration_ms >= 100
 
 
 def test_assertions_poll_for_late_content(browser_session: BrowserSession) -> None:

@@ -19,6 +19,7 @@ from webtest_agent.models import TestResult as ResultModel
 from webtest_agent.models import TestStatus as Status
 from webtest_agent.reporting.json_report import write_json_report
 from webtest_agent.review import ReviewResult
+from webtest_agent.safety.approval import DenyingApprover
 
 runner = CliRunner()
 
@@ -134,7 +135,7 @@ def test_run_executes_approved_cases_and_writes_json_and_junit(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
-    monkeypatch.setattr(cli, "load_spec", lambda path: make_story())
+    monkeypatch.setattr(cli, "load_spec", lambda path, **kwargs: make_story())
     spec = make_spec(tmp_path)
     write_cases(tmp_path / "example_login.cases.json", [make_case()])
     calls = install_run_fake(monkeypatch, [Status.PASS])
@@ -174,11 +175,115 @@ def test_run_executes_approved_cases_and_writes_json_and_junit(
     assert "JUnit report" in outcome.output
 
 
+def test_run_preapproves_categories_and_denies_by_default(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
+    monkeypatch.setattr(cli, "load_spec", lambda path, **kwargs: make_story())
+    spec = make_spec(tmp_path)
+    write_cases(tmp_path / "example_login.cases.json", [make_case()])
+    calls = install_run_fake(monkeypatch, [Status.PASS])
+
+    outcome = runner.invoke(
+        cli.app,
+        [
+            "run",
+            str(spec),
+            "--runs-dir",
+            str(tmp_path / "runs"),
+            "--run-id",
+            "approve-run",
+            "--approve",
+            "pay",
+            "--approve",
+            "PAY",
+            "--non-interactive",
+            "--no-live",
+        ],
+    )
+
+    assert outcome.exit_code == 0, outcome.output
+    assert calls[0]["approvals"] == ("pay",)
+    assert isinstance(calls[0]["approver"], DenyingApprover)
+    assert "Pre-approved categories: pay" in outcome.output
+
+
+def test_run_rejects_an_unknown_approval_category(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
+    monkeypatch.setattr(cli, "load_spec", lambda path, **kwargs: make_story())
+    spec = make_spec(tmp_path)
+    write_cases(tmp_path / "example_login.cases.json", [make_case()])
+    install_run_fake(monkeypatch, [Status.PASS])
+
+    outcome = runner.invoke(
+        cli.app,
+        [
+            "run",
+            str(spec),
+            "--runs-dir",
+            str(tmp_path / "runs"),
+            "--approve",
+            "destroy",
+            "--no-live",
+        ],
+    )
+
+    assert outcome.exit_code == 1
+    assert "unknown approval category: destroy" in outcome.output
+    assert "delete, pay, send" in outcome.output
+
+
+def test_run_passes_known_placeholders_to_load_spec(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_load_spec(path: Any, **kwargs: Any) -> Story:
+        captured.update(kwargs)
+        return make_story()
+
+    monkeypatch.setattr(
+        cli,
+        "get_settings",
+        lambda: Settings(
+            google_api_key=SecretStr("fake-api-key-for-tests"),
+            gemini_model="gemini-test",
+            base_url="http://localhost:5173",
+            allowed_hosts=["localhost:5173"],
+            headless=True,
+            extra_secrets={"ADMIN_PASSWORD": SecretStr("s3cret-value")},
+        ),
+    )
+    monkeypatch.setattr(cli, "load_spec", fake_load_spec)
+    spec = make_spec(tmp_path)
+    write_cases(tmp_path / "example_login.cases.json", [make_case()])
+    install_run_fake(monkeypatch, [Status.PASS])
+
+    outcome = runner.invoke(
+        cli.app,
+        [
+            "run",
+            str(spec),
+            "--runs-dir",
+            str(tmp_path / "runs"),
+            "--run-id",
+            "placeholders",
+            "--no-live",
+        ],
+    )
+
+    assert outcome.exit_code == 0, outcome.output
+    assert "ADMIN_PASSWORD" in captured["known_placeholders"]
+    assert "GOOGLE_API_KEY" in captured["known_placeholders"]
+
+
 def test_run_exits_nonzero_when_a_case_fails(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
-    monkeypatch.setattr(cli, "load_spec", lambda path: make_story())
+    monkeypatch.setattr(cli, "load_spec", lambda path, **kwargs: make_story())
     spec = make_spec(tmp_path)
     write_cases(tmp_path / "example_login.cases.json", [make_case()])
     install_run_fake(monkeypatch, [Status.FAIL])
@@ -206,7 +311,7 @@ def test_run_generates_and_reviews_cases_when_the_approved_file_is_missing(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
-    monkeypatch.setattr(cli, "load_spec", lambda path: make_story())
+    monkeypatch.setattr(cli, "load_spec", lambda path, **kwargs: make_story())
     case = make_case()
     monkeypatch.setattr(
         cli,
@@ -243,7 +348,7 @@ def test_run_with_no_generate_requires_an_approved_cases_file(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
-    monkeypatch.setattr(cli, "load_spec", lambda path: make_story())
+    monkeypatch.setattr(cli, "load_spec", lambda path, **kwargs: make_story())
     spec = make_spec(tmp_path)
 
     outcome = runner.invoke(
@@ -272,7 +377,7 @@ def test_run_reports_a_config_error_before_touching_the_browser(
 
 def test_run_rejects_an_invalid_cases_file(monkeypatch: Any, tmp_path: Path) -> None:
     monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
-    monkeypatch.setattr(cli, "load_spec", lambda path: make_story())
+    monkeypatch.setattr(cli, "load_spec", lambda path, **kwargs: make_story())
     spec = make_spec(tmp_path)
     (tmp_path / "example_login.cases.json").write_text(
         json.dumps({"cases": [{"id": "bad id"}]}),

@@ -19,13 +19,16 @@ value cannot leak through a guardrail error.
 
 from __future__ import annotations
 
+import json
 import re
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlsplit
 
+from webtest_agent.safety.approval import ApprovalLedger, ApprovalRequest
 from webtest_agent.safety.redact import SecretRedactor
 
 if TYPE_CHECKING:
@@ -49,6 +52,14 @@ class BlockedHostError(GuardrailViolation):
 
 class BlockedActionError(GuardrailViolation):
     """An action matches a destructive pattern and has not been approved."""
+
+
+class ActionDeniedError(BlockedActionError):
+    """A human explicitly denied a blocked action.
+
+    The message is written for the model: the same call must not be retried,
+    and the model should finish with a ``fail`` verdict that names the denial.
+    """
 
 
 class StepLimitExceededError(GuardrailViolation):
@@ -244,6 +255,31 @@ def _action_text(tool: str, arguments: Mapping[str, Any]) -> str:
     return " ".join(parts)
 
 
+def _describe_action(
+    tool: str, arguments: Mapping[str, Any], *, value_limit: int = 60
+) -> str:
+    """Return a short, human-readable description of one action.
+
+    Values are truncated and a ``fill`` value is omitted for the same reason the
+    action text omits it: it is data, and it may be a secret placeholder.
+    """
+    parts: list[str] = []
+    for key, value in arguments.items():
+        if key in _NON_ACTION_ARGUMENTS:
+            continue
+        if tool == "fill" and key == "value":
+            continue
+        text = (
+            value
+            if isinstance(value, str)
+            else json.dumps(value, ensure_ascii=False, default=str)
+        )
+        if len(text) > value_limit:
+            text = text[: value_limit - 1] + "…"
+        parts.append(f"{key}={text!r}")
+    return f"{tool} " + " ".join(parts) if parts else tool
+
+
 class Guardrails:
     """Host, destructive-action and limit checks for one test case."""
 
@@ -257,6 +293,7 @@ class Guardrails:
         approvals: Iterable[str] = (),
         redactor: SecretRedactor | None = None,
         clock: Callable[[], float] = time.monotonic,
+        ledger: ApprovalLedger | None = None,
     ) -> None:
         if max_steps < 1:
             raise GuardrailConfigError("max_steps must be greater than zero")
@@ -279,9 +316,14 @@ class Guardrails:
             approval.strip().lower() for approval in approvals if approval.strip()
         }
         self.redactor = redactor or SecretRedactor()
+        # Optional human-in-the-loop channel. Without one, every blocked action
+        # is refused exactly as it was before approvals existed.
+        self.ledger = ledger
         self._clock = clock
         self._started_at: float | None = None
         self._steps = 0
+        # Time spent waiting for a human is excluded from the run timeout.
+        self._paused_s = 0.0
 
     @classmethod
     def from_settings(
@@ -343,7 +385,21 @@ class Guardrails:
     def elapsed_s(self) -> float:
         if self._started_at is None:
             return 0.0
-        return self._clock() - self._started_at
+        return max(0.0, self._clock() - self._started_at - self._paused_s)
+
+    @contextmanager
+    def pause_clock(self) -> Iterator[None]:
+        """Exclude the enclosed wait from the run timeout.
+
+        The approval prompt uses this: thinking time is not agent time, and a
+        human who takes a minute must not silently burn the case budget. The
+        step cap is unaffected.
+        """
+        started = self._clock()
+        try:
+            yield
+        finally:
+            self._paused_s += max(0.0, self._clock() - started)
 
     def check_time(self) -> None:
         """Raise when the run timeout has expired."""
@@ -379,17 +435,52 @@ class Guardrails:
         return url
 
     def check_action(self, tool: str, arguments: Mapping[str, Any]) -> None:
-        """Refuse destructive action patterns unless their category is approved."""
+        """Refuse destructive action patterns unless their category is approved.
+
+        This is the single choke point for the action gate: the agent loop and
+        the browser tools both call it, and the tools call it a second time for
+        one call. With an :class:`~webtest_agent.safety.approval.ApprovalLedger`
+        a blocked pattern asks a human instead of failing outright; the one-shot
+        memo on ``(step, label)`` keeps that to one prompt per call.
+        """
         self._ensure_started()
         self.check_time()
         text = _action_text(tool, arguments)
         for blocked in self.blocked_patterns:
             if blocked.label in self.approvals:
                 continue
-            if blocked.matches(text):
+            if not blocked.matches(text):
+                continue
+            ledger = self.ledger
+            if ledger is None:
                 raise BlockedActionError(
                     f"blocked {blocked.label!r} action in {tool!r}; "
                     "approve this category before it can run"
+                )
+            if ledger.approved(blocked.label):
+                continue
+            if ledger.take_once(self._steps, blocked.label):
+                continue
+            request = ApprovalRequest(
+                case_id=ledger.case_id,
+                step=self._steps,
+                tool=tool,
+                label=blocked.label,
+                summary=self.redactor.redact(_describe_action(tool, arguments)),
+                arguments=self.redactor.redact_data(dict(arguments)),
+                matched_text=self.redactor.redact(text)[:200],
+            )
+            with self.pause_clock():
+                record = ledger.decide(request)
+            if record is None:
+                # The category was approved while the request was built.
+                continue
+            if not record.granted:
+                raise ActionDeniedError(
+                    f"denied by human: the {blocked.label!r} action in {tool!r} "
+                    "was not approved; this call will not run. Do not retry it. "
+                    "Assert what is already on screen, or finish with verdict "
+                    "'fail' and say the action was denied."
                 )
 
     def check_tool_call(self, tool: str, arguments: Mapping[str, Any]) -> int:

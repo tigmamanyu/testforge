@@ -6,10 +6,17 @@ import json
 from pathlib import Path
 
 from webtest_agent.harness.artifacts import RunArtifacts, safe_name
-from webtest_agent.models import RunReport, StepResult
+from webtest_agent.models import (
+    ApprovalRecord,
+    ApprovalScope,
+    ApprovalSource,
+    RunReport,
+    StepResult,
+)
 from webtest_agent.models import TestCase as CaseModel
 from webtest_agent.models import TestResult as ResultModel
 from webtest_agent.models import TestStatus as Status
+from webtest_agent.safety.approval import APPROVAL_POLICY_VERSION
 from webtest_agent.safety.redact import PLACEHOLDER_PASSWORD, SecretRedactor
 
 
@@ -123,6 +130,41 @@ def test_append_step_writes_redacted_jsonl_with_attempt_numbers(tmp_path: Path) 
     assert records[1]["attempt"] == 2
     assert records[0]["tool"] == "fill"
     assert records[0]["arguments"]["value"] == PLACEHOLDER_PASSWORD
+    assert "hunter2" not in case.steps_path.read_text(encoding="utf-8")
+
+
+def test_append_approval_shares_steps_jsonl_in_execution_order(tmp_path: Path) -> None:
+    redactor = SecretRedactor({PLACEHOLDER_PASSWORD: "hunter2"})
+    artifacts = RunArtifacts.create(tmp_path / "runs", run_id="run-1", redactor=redactor)
+    case = artifacts.case("tc-1")
+    step = StepResult(index=0, tool="fill", arguments={"selector": "#password"}, ok=True)
+    record = ApprovalRecord(
+        case_id="tc-1",
+        step=1,
+        tool="click",
+        label="pay",
+        granted=True,
+        scope=ApprovalScope.ONCE,
+        approver="human:cli",
+        source=ApprovalSource.PROMPT,
+        policy_version=APPROVAL_POLICY_VERSION,
+        target="click text=Pay hunter2",
+    )
+
+    case.append_step(step, attempt=1)
+    case.append_approval(record, attempt=1)
+
+    records = [
+        json.loads(line)
+        for line in case.steps_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [item["record_type"] for item in records] == ["step", "approval"]
+    approval = records[1]
+    assert approval["attempt"] == 1
+    assert approval["label"] == "pay"
+    assert approval["granted"] is True
+    assert approval["scope"] == "once"
+    assert approval["policy_version"] == APPROVAL_POLICY_VERSION
     assert "hunter2" not in case.steps_path.read_text(encoding="utf-8")
 
 

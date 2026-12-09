@@ -7,44 +7,8 @@ from types import SimpleNamespace
 from langchain_core.messages import AIMessage
 
 from webtest_agent.agent.graph import parse_tool_call, tool_schemas
-from webtest_agent.agent.state import (
-    AgentResult,
-    Evidence,
-    ToolCall,
-    action_signature,
-    missing_outcomes,
-)
+from webtest_agent.agent.state import AgentResult, Evidence, ToolCall, missing_outcomes
 from webtest_agent.models import TestStatus as Status
-
-
-def test_action_signature_ignores_argument_order_and_call_id() -> None:
-    first = ToolCall(
-        name="click",
-        arguments={"selector": "#login"},
-        call_id="call-1",
-    )
-    second = ToolCall(
-        name="click",
-        arguments={"selector": "#login"},
-        call_id="call-2",
-    )
-
-    assert action_signature(first) == action_signature(second)
-
-
-def test_action_signature_distinguishes_tool_and_arguments() -> None:
-    click = ToolCall(name="click", arguments={"selector": "#login"})
-    fill = ToolCall(name="fill", arguments={"selector": "#login", "value": "alice"})
-    other_click = ToolCall(name="click", arguments={"selector": "#cancel"})
-
-    signatures = {action_signature(click), action_signature(fill), action_signature(other_click)}
-    assert len(signatures) == 3
-
-
-def test_action_signature_handles_non_string_arguments() -> None:
-    call = ToolCall(name="select", arguments={"selector": "#role", "value": ["admin"]})
-
-    assert action_signature(call) == 'select:{"selector":"#role","value":["admin"]}'
 
 
 def evidence(outcome: int | None, *, passed: bool = True) -> Evidence:
@@ -145,10 +109,16 @@ def test_tool_schemas_advertise_every_assertion_and_finish() -> None:
         "assert_not_visible",
         "assert_text",
         "assert_count",
+        "assert_checked",
         "finish",
     ):
         assert name in schemas
 
     assert "outcome" in schemas["assert_text"]["parameters"]["required"]
     assert "outcome" in schemas["assert_count"]["parameters"]["required"]
+    assert "outcome" in schemas["assert_checked"]["parameters"]["required"]
+    assert (
+        schemas["assert_checked"]["parameters"]["properties"]["expected"]["type"]
+        == "boolean"
+    )
     assert schemas["finish"]["parameters"]["required"] == ["verdict", "reason"]

@@ -13,10 +13,8 @@ test passes a scripted object with ``bind_tools`` and ``invoke`` that returns
 ``langchain_core`` messages. :func:`run_test_case` is the public entry point used
 by the harness.
 
-Two guards keep the loop honest between the model and the page: an identical
-non-idempotent action (``navigate``/``click``/``press_key``) is refused after it
-has run once, and a transient provider failure (503/429/timeout) is retried a
-few times before the step is reported as an infrastructure error.
+A transient provider failure (503/429/timeout) is retried a few times before the
+step is reported as an infrastructure error.
 """
 
 from __future__ import annotations
@@ -59,7 +57,9 @@ from webtest_agent.browser.session import BrowserSession, BrowserSessionError, s
 from webtest_agent.browser.tools import BrowserTools, ToolResult
 from webtest_agent.config import ConfigError, Settings
 from webtest_agent.models import StepResult, Story, TestCase, TestStatus
+from webtest_agent.safety.approval import RunAbortedError
 from webtest_agent.safety.guardrails import (
+    ActionDeniedError,
     Guardrails,
     GuardrailViolation,
     StepLimitExceededError,
@@ -92,11 +92,10 @@ _OUTCOME_DESCRIPTION: Final = (
     "at least one passing assertion tagged with each expected outcome number."
 )
 
-# Page actions that are not idempotent: replaying one with identical arguments
-# repeats a real side effect, which the standards audit rejects (agentest
-# T1-006/T1-011/T2-003). They match the `idempotentHint: false` hints in
-# agent_meta/tools.json; `fill` and `select` set the value twice to the same
-# state, so they stay repeatable.
+# Page actions that are not idempotent. They match the `idempotentHint: false`
+# hints in agent_meta/tools.json; `fill` and `select` set the value twice to the
+# same state, so they are idempotent. Used to remember which calls a human
+# explicitly denied so an identical retry is not re-prompted.
 NON_IDEMPOTENT_TOOL_NAMES: Final[frozenset[str]] = frozenset({"navigate", "click", "press_key"})
 
 # A transient provider failure (503/429/timeout) is retried inside the step so
@@ -147,7 +146,7 @@ def tool_schemas() -> list[dict[str, Any]]:
             "name": "navigate",
             "description": (
                 "Open an absolute URL on an allowed host, or a path relative to "
-                "the base URL. Repeating identical arguments is refused."
+                "the base URL."
             ),
             "parameters": {
                 "type": "object",
@@ -159,8 +158,7 @@ def tool_schemas() -> list[dict[str, Any]]:
             "name": "click",
             "description": (
                 "Click the first element matching a selector. Prefer a role "
-                'selector such as role=button[name="Log in"] or text=Log in. '
-                "Repeating identical arguments is refused."
+                'selector such as role=button[name="Log in"] or text=Log in.'
             ),
             "parameters": {
                 "type": "object",
@@ -200,8 +198,7 @@ def tool_schemas() -> list[dict[str, Any]]:
         {
             "name": "press_key",
             "description": (
-                "Press a keyboard key, on an element when a selector is given. "
-                "Repeating identical arguments is refused."
+                "Press a keyboard key, on an element when a selector is given."
             ),
             "parameters": {
                 "type": "object",
@@ -295,6 +292,30 @@ def tool_schemas() -> list[dict[str, Any]]:
                     "outcome": outcome,
                 },
                 "required": ["selector", "expected", "outcome"],
+            },
+        },
+        {
+            "name": "assert_checked",
+            "description": (
+                "Assert the checked state of checkbox or radio elements matching "
+                "the selector. Pass expected=false to assert that none match."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "selector": {"type": "string"},
+                    "expected": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": (
+                            "True (default) asserts at least one match is checked; "
+                            "false asserts none is."
+                        ),
+                    },
+                    "timeout_ms": timeout,
+                    "outcome": outcome,
+                },
+                "required": ["selector", "outcome"],
             },
         },
         {
@@ -504,6 +525,7 @@ class _ToolOutcome:
     error: str | None = None
     duration_ms: int = 0
     evidence: Evidence | None = None
+    denied: bool = False
 
 
 @dataclass(slots=True)
@@ -678,16 +700,15 @@ def build_agent_graph(runtime: _Runtime) -> CompiledStateGraph:
 
         if call.name in NON_IDEMPOTENT_TOOL_NAMES:
             signature = action_signature(call)
-            if signature in state.get("executed_actions", []):
+            if signature in state.get("blocked_actions", []):
                 return reject_call(
                     state,
                     call,
                     (
-                        f"refused: an identical {call.name} call already ran in this "
-                        "test case and replaying it would repeat the same side effect. "
-                        "Read the observation, assert what is on screen, or choose a "
-                        "different element or action. If the page cannot progress, "
-                        "finish with verdict 'fail' and say why."
+                        "refused: this call was already denied by the human in this "
+                        "test case; it will not be prompted again. Do not retry it. "
+                        "Assert what is already on screen, or finish with verdict "
+                        "'fail' and say the action was denied."
                     ),
                 )
 
@@ -695,12 +716,16 @@ def build_agent_graph(runtime: _Runtime) -> CompiledStateGraph:
             runtime.guardrails.check_tool_call(call.name, arguments)
         except (StepLimitExceededError, TimeLimitExceededError) as error:
             return finish_error(str(error))
+        except ActionDeniedError as error:
+            return reject_call(state, call, str(error), blocked=True)
         except GuardrailViolation as error:
             return reject_call(state, call, str(error))
 
         return {"pending": call}
 
-    def reject_call(state: AgentState, call: ToolCall, summary: str) -> dict[str, Any]:
+    def reject_call(
+        state: AgentState, call: ToolCall, summary: str, *, blocked: bool = False
+    ) -> dict[str, Any]:
         safe_summary = runtime.redactor.redact(summary)
         arguments = safe_arguments(call.arguments)
         step = StepResult(
@@ -718,7 +743,16 @@ def build_agent_graph(runtime: _Runtime) -> CompiledStateGraph:
             summary=safe_summary,
         )
         emit(step)
-        return {"pending": None, "steps": [step], "history": [note]}
+        update: dict[str, Any] = {
+            "pending": None,
+            "steps": [step],
+            "history": [note],
+        }
+        if blocked:
+            # A human denial is final for this call: remember the signature so a
+            # retry is refused before it can prompt again.
+            update["blocked_actions"] = [action_signature(call)]
+        return update
 
     def handle_finish(state: AgentState, call: ToolCall) -> dict[str, Any]:
         arguments = dict(call.arguments)
@@ -812,6 +846,9 @@ def build_agent_graph(runtime: _Runtime) -> CompiledStateGraph:
         tool_started_ns = time.time_ns()
         try:
             outcome = _dispatch(call, runtime)
+        except RunAbortedError:
+            # An abort must escape the loop; the harness stops the run.
+            raise
         except ToolArgumentError as error:
             message = runtime.redactor.redact(f"invalid arguments: {error}")
             outcome = _ToolOutcome(
@@ -867,11 +904,11 @@ def build_agent_graph(runtime: _Runtime) -> CompiledStateGraph:
             "steps": [step],
             "history": [note],
         }
-        if call.name in NON_IDEMPOTENT_TOOL_NAMES and outcome.ok:
-            # Record the successful side effect so an identical replay is refused
-            # later. A failed action is not recorded: retrying it is recovery, and
-            # the standards audit only counts duplicate *successful* writes.
-            update["executed_actions"] = [action_signature(call)]
+        if call.name in NON_IDEMPOTENT_TOOL_NAMES and outcome.denied:
+            # The tool path can meet the gate when the graph path did not match
+            # (an opaque selector whose visible label is destructive). The human
+            # still said no, so refuse an identical retry before it can prompt.
+            update["blocked_actions"] = [action_signature(call)]
         if outcome.evidence is not None:
             update["evidence"] = [outcome.evidence]
         emit(step)
@@ -1044,7 +1081,7 @@ def run_test_case(
         "history": [],
         "evidence": [],
         "steps": [],
-        "executed_actions": [],
+        "blocked_actions": [],
         "finish_rejections": 0,
         "done": False,
         "status": None,
@@ -1057,6 +1094,9 @@ def run_test_case(
             initial,
             config={"recursion_limit": max(50, config.max_steps * 5 + 20)},
         )
+    except RunAbortedError:
+        # The harness turns this into a non-retryable stop for the whole run.
+        raise
     except Exception as error:  # graph/recursion failures are infrastructure errors
         reason = runtime_redactor.redact(
             f"agent graph failed: {short_error(error)}"
@@ -1165,6 +1205,12 @@ def _dispatch_assertion(call: ToolCall, runtime: _Runtime) -> _ToolOutcome:
             _require_int(arguments, "expected", minimum=0),
             timeout_ms=timeout_ms,
         )
+    elif name == "assert_checked":
+        result = runtime.assertions.assert_checked(
+            _require_str(arguments, "selector"),
+            _require_bool(arguments, "expected", default=True),
+            timeout_ms=timeout_ms,
+        )
     else:  # pragma: no cover - guarded by ASSERTION_TOOL_NAMES
         raise ToolArgumentError(f"unsupported assertion tool {name!r}")
 
@@ -1180,6 +1226,7 @@ def _from_tool_result(name: str, result: ToolResult) -> _ToolOutcome:
             url=result.url,
             error=result.error or summary,
             duration_ms=result.duration_ms,
+            denied=result.denied,
         )
     return _ToolOutcome(
         ok=True,
@@ -1280,6 +1327,16 @@ def _require_int(arguments: Mapping[str, Any], key: str, *, minimum: int) -> int
     if number < minimum:
         raise ToolArgumentError(f"'{key}' must be at least {minimum}.")
     return number
+
+
+def _require_bool(arguments: Mapping[str, Any], key: str, *, default: bool) -> bool:
+    """Return a JSON boolean argument, falling back to ``default`` when absent."""
+    value = arguments.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ToolArgumentError(f"'{key}' must be a boolean.")
+    return value
 
 
 def _as_int(value: Any, key: str) -> int:

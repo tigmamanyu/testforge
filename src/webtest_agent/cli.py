@@ -41,6 +41,7 @@ from webtest_agent.harness.artifacts import ArtifactError, RunArtifacts
 from webtest_agent.harness.runner import HarnessConfigError, run_cases
 from webtest_agent.models import Story, TestCase, format_validation_error
 from webtest_agent.reporting import ReportError
+from webtest_agent.reporting.approval_prompt import ConsoleApprover
 from webtest_agent.reporting.console import RunConsole, print_summary
 from webtest_agent.reporting.json_report import load_json_report, write_json_report
 from webtest_agent.reporting.junit_report import write_junit_report
@@ -51,6 +52,8 @@ from webtest_agent.review import (
     review_cases,
     write_review,
 )
+from webtest_agent.safety.approval import DenyingApprover
+from webtest_agent.safety.guardrails import DEFAULT_BLOCKED_ACTION_PATTERNS
 from webtest_agent.safety.redact import SecretRedactor
 from webtest_agent.spec_loader import SpecError, load_spec
 
@@ -91,6 +94,25 @@ def _print_audit(console: Console, summary: dict[str, object], *, limit: int = 2
 def _default_cases_path(spec: Path) -> Path:
     """Return the approved-cases file written by ``generate``."""
     return spec.with_name(f"{spec.stem}.cases.json")
+
+
+def _normalise_approvals(values: list[str] | None) -> tuple[str, ...]:
+    """Validate and de-duplicate ``--approve`` categories.
+
+    Only the labels the guardrail actually blocks are accepted; a typo must not
+    silently approve nothing (or everything).
+    """
+    known = {pattern.label for pattern in DEFAULT_BLOCKED_ACTION_PATTERNS}
+    requested = {
+        value.strip().lower() for value in (values or []) if value.strip()
+    }
+    unknown = sorted(requested - known)
+    if unknown:
+        raise CliError(
+            f"unknown approval category: {', '.join(unknown)}; "
+            f"valid categories: {', '.join(sorted(known))}"
+        )
+    return tuple(sorted(requested))
 
 
 def _generate_and_review(
@@ -226,7 +248,7 @@ def generate(
     try:
         settings = get_settings()
         redactor = SecretRedactor.from_settings(settings)
-        story = load_spec(spec)
+        story = load_spec(spec, known_placeholders=redactor.placeholder_names)
         result = _generate_and_review(
             story,
             settings=settings,
@@ -332,6 +354,23 @@ def run(
             help="Audit the agent's own traces with agentest after the run.",
         ),
     ] = True,
+    approve: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--approve",
+            help=(
+                "Pre-approve a blocked action category for the run "
+                "(delete, pay or send). Repeatable; a human-only control."
+            ),
+        ),
+    ] = None,
+    non_interactive: Annotated[
+        bool,
+        typer.Option(
+            "--non-interactive",
+            help="Never prompt; deny every blocked action (fail closed).",
+        ),
+    ] = False,
 ) -> None:
     """Execute approved test cases against the target application."""
     console = Console()
@@ -341,7 +380,7 @@ def run(
         redactor = SecretRedactor.from_settings(settings)
         settings.require_google_api_key()
         settings.require_gemini_model()
-        story = load_spec(spec)
+        story = load_spec(spec, known_placeholders=redactor.placeholder_names)
         cases_path = cases or _default_cases_path(spec)
         if regenerate and not generate_missing:
             raise CliError("--regenerate cannot be combined with --no-generate.")
@@ -379,6 +418,7 @@ def run(
             )
 
         approved = _load_cases(cases_path)
+        preapproved = _normalise_approvals(approve)
         artifacts = RunArtifacts.create(runs_dir, run_id=run_id, redactor=redactor)
         run_console = RunConsole(console=console, redactor=redactor, use_live=live)
         run_console.configure(
@@ -387,6 +427,16 @@ def run(
             base_url=story.base_url,
             cases=approved,
             model=settings.gemini_model,
+        )
+        if preapproved:
+            console.print(
+                "Pre-approved categories: "
+                f"[bold]{escape(', '.join(preapproved))}[/bold] (human-set via --approve)."
+            )
+        approver = (
+            DenyingApprover()
+            if non_interactive
+            else ConsoleApprover(console=console, redactor=redactor, live=run_console)
         )
 
         with run_console:
@@ -397,6 +447,9 @@ def run(
                 artifacts=artifacts,
                 on_step=run_console.on_step,
                 on_case=run_console.on_case,
+                on_approval=run_console.on_approval,
+                approver=approver,
+                approvals=preapproved,
             )
             run_console.finish(report)
 

@@ -67,13 +67,19 @@ def install_fakes(
     cases: list[Case] | None = None,
     result: ReviewResult | None = None,
     error: Exception | None = None,
+    captured: dict[str, Any] | None = None,
 ) -> Path:
     spec_path = tmp_path / "example_login.yaml"
     spec_path.write_text("id: login-smoke\n", encoding="utf-8")
     fake_cases = cases if cases is not None else make_cases()
 
+    def fake_load_spec(path: Any, **kwargs: Any) -> Story:
+        if captured is not None:
+            captured.update(kwargs)
+        return make_story()
+
     monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
-    monkeypatch.setattr(cli, "load_spec", lambda path: make_story())
+    monkeypatch.setattr(cli, "load_spec", fake_load_spec)
     if error is not None:
 
         def fail(self: Any, story: Story) -> list[Case]:
@@ -161,6 +167,33 @@ def test_generate_dry_run_writes_nothing(monkeypatch: Any, tmp_path: Path) -> No
     assert "Dry run" in outcome.output
 
 
+def test_generate_passes_known_placeholders_to_load_spec(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    captured: dict[str, Any] = {}
+    spec_path = install_fakes(
+        monkeypatch,
+        tmp_path,
+        result=ReviewResult(approved=()),
+        captured=captured,
+    )
+    monkeypatch.setattr(
+        cli,
+        "get_settings",
+        lambda: Settings(
+            google_api_key=SecretStr("fake-api-key-for-tests"),
+            gemini_model="gemini-test",
+            extra_secrets={"ADMIN_PASSWORD": SecretStr("s3cret-value")},
+        ),
+    )
+
+    outcome = runner.invoke(cli.app, ["generate", str(spec_path), "--dry-run"])
+
+    assert outcome.exit_code == 0, outcome.output
+    assert "ADMIN_PASSWORD" in captured["known_placeholders"]
+    assert "GOOGLE_API_KEY" in captured["known_placeholders"]
+
+
 def test_generate_with_no_approved_cases_does_not_write(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
@@ -196,7 +229,7 @@ def test_generate_reports_a_gemini_error(monkeypatch: Any, tmp_path: Path) -> No
 def test_generate_reports_a_spec_error(monkeypatch: Any, tmp_path: Path) -> None:
     spec_path = install_fakes(monkeypatch, tmp_path)
 
-    def fail(path: Any) -> Story:
+    def fail(path: Any, **kwargs: Any) -> Story:
         raise SpecError("bad spec")
 
     monkeypatch.setattr(cli, "load_spec", fail)

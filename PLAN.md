@@ -50,7 +50,7 @@ Two separate verdicts, never merged:
 |---|---|
 | Browser tools | Thin Playwright wrapper: `navigate`, `click`, `fill`, `select`, `press_key`, `wait_for`, `read_state`, `screenshot`. |
 | Observation | Compact page view for the LLM: URL, title, ARIA snapshot of the page, visible errors/toasts, recent console/network errors. Screenshot only on request or on failure. |
-| Assertion tools | Deterministic checks the LLM must call to conclude: `assert_url`, `assert_visible`, `assert_not_visible`, `assert_text`, `assert_count`. The LLM can never mark a test passed without these. |
+| Assertion tools | Deterministic checks the LLM must call to conclude: `assert_url`, `assert_visible`, `assert_not_visible`, `assert_text`, `assert_count`, `assert_checked`. The LLM can never mark a test passed without these. |
 | Agent brain | LangGraph graph with Gemini function calling. Picks the next tool call from the goal and current observation. |
 | Guardrails | Deterministic code, not prompts: domain allowlist, blocked action patterns (delete / pay / send without approval), step cap, timeouts, secret redaction. |
 | Harness | Test lifecycle, retries, fresh browser context per test, artifact capture. |
@@ -244,6 +244,13 @@ Each milestone is small, has a clear "done when", and is mergeable on its own. E
 - **Build:** emit OTel GenAI spans for each LLM and tool call to `runs/<ts>/traces/*.jsonl`. Write `agent-card.json` and `tools.json` for the testing agent (annotate tools with `readOnlyHint` / `destructiveHint`). After each run, call `agentest std run --otlp ... --card ... --tools ...` and store the output in `audit/`.
 - **Before starting:** read agentest's User Guide for the exact span attributes it needs, since many checks report n/a without them.
 - **Done when:** a run produces an audit report with a non-trivial share of checks decided (not n/a), shown separately from the app verdict.
+
+### Approved add-on: human-in-the-loop guardrail approvals (HITL)
+- **Plan:** `docs/plans/hitl-approval.md` (approved before implementation; extends M4, M8 and M9).
+- **Build:** when a destructive `delete`/`pay`/`send` action is blocked, a human may approve it
+  once, for the case, or for the run, deny it, or abort the run. Fail closed without a TTY or with
+  `--non-interactive`; pre-approval only via `--approve`; each decision is recorded in
+  `steps.jsonl` and as an `agentest.approval` span.
 
 ### M10: Hardening and CI
 - **Build:** GitHub Actions running ruff and the unit + integration tests (no live LLM calls; the LLM is faked in tests). README with quickstart. A small set of seeded-bug scenarios to measure whether the agent catches known defects.

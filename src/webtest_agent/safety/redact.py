@@ -1,9 +1,10 @@
 """Secret placeholders, substitution and redaction (M4).
 
 The agent never receives a real credential. Prompts and page observations only
-contain placeholders such as ``{{TEST_PASSWORD}}``; browser tools substitute the
-real value immediately before typing it, and every value that leaves the safety
-layer passes through :meth:`SecretRedactor.redact` first.
+contain placeholders such as ``{{TEST_PASSWORD}}`` or ``{{ADMIN_PASSWORD}}``;
+browser tools substitute the real value immediately before typing it, and every
+value that leaves the safety layer passes through
+:meth:`SecretRedactor.redact` first.
 
 Redaction is deliberately deterministic:
 
@@ -121,12 +122,19 @@ class SecretRedactor:
             secrets[PLACEHOLDER_PASSWORD] = settings.test_password.get_secret_value()
         if settings.google_api_key is not None:
             secrets[PLACEHOLDER_API_KEY] = settings.google_api_key.get_secret_value()
+        for name, value in settings.extra_secrets.items():
+            secrets["{{" + name + "}}"] = value.get_secret_value()
         return cls(secrets)
 
     @property
     def placeholders(self) -> tuple[str, ...]:
         """The configured placeholders, sorted for stable display."""
         return tuple(sorted(self._secrets))
+
+    @property
+    def placeholder_names(self) -> tuple[str, ...]:
+        """The bare names of the configured ``{{NAME}}`` placeholders."""
+        return tuple(sorted(name[2:-2] for name in self._secrets))
 
     def substitute(self, text: str) -> str:
         """Replace known placeholders in ``text`` with their real values.

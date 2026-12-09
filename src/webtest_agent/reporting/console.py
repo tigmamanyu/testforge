@@ -28,6 +28,8 @@ from rich.table import Table
 from rich.text import Text
 
 from webtest_agent.models import (
+    ApprovalRecord,
+    ApprovalScope,
     RunReport,
     StepResult,
     TestCase,
@@ -40,6 +42,12 @@ _STATUS_STYLES: dict[TestStatus, str] = {
     TestStatus.PASS: "green",
     TestStatus.FAIL: "red",
     TestStatus.ERROR: "yellow",
+}
+
+_SCOPE_LABELS: dict[ApprovalScope, str] = {
+    ApprovalScope.ONCE: "once",
+    ApprovalScope.CASE: "case",
+    ApprovalScope.RUN: "run",
 }
 
 
@@ -131,18 +139,41 @@ class RunConsole:
         return self
 
     def __enter__(self) -> RunConsole:
-        if self.use_live and self.console.is_terminal:
-            self._live = Live(
-                self.render(),
-                console=self.console,
-                refresh_per_second=self.refresh_per_second,
-                transient=False,
-            )
-            self._live.start(refresh=False)
+        self._start_live()
         return self
 
     def __exit__(self, *_: object) -> None:
         self._stop_live()
+
+    def _start_live(self) -> None:
+        if self._live is not None:
+            return
+        if not (self.use_live and self.console.is_terminal):
+            return
+        self._live = Live(
+            self.render(),
+            console=self.console,
+            refresh_per_second=self.refresh_per_second,
+            transient=False,
+        )
+        self._live.start(refresh=False)
+
+    def pause_live(self) -> None:
+        """Stop the live panel so a prompt can be read without being clobbered.
+
+        Safe to call when no panel is running (CI, a pipe, ``--no-live``): it is
+        a no-op, and :meth:`resume_live` then does nothing either.
+        """
+        if self._live is not None:
+            try:
+                self._live.update(self.render())
+            except Exception:  # a view must never break a run
+                pass
+        self._stop_live()
+
+    def resume_live(self) -> None:
+        """Restart the live panel after :meth:`pause_live`."""
+        self._start_live()
 
     # -- harness callbacks -------------------------------------------------
 
@@ -173,6 +204,24 @@ class RunConsole:
         self.current_case_title = result.title
         if result.case_id in self._order:
             self.current_case_index = self._order[result.case_id] + 1
+        self._refresh()
+
+    def on_approval(self, record: ApprovalRecord) -> None:
+        """Print one human approval decision (prompt, pre-approval or denial)."""
+        line = Text()
+        if record.granted:
+            scope = _SCOPE_LABELS.get(record.scope, "once") if record.scope else "once"
+            line.append("approved", style="green")
+            line.append(f" '{record.label}' {scope}")
+        else:
+            line.append("denied", style="red")
+            line.append(f" '{record.label}'")
+        line.append(
+            f" · {self.redactor.redact(record.case_id or 'run')}"
+            f" · step {record.step} · {self.redactor.redact(record.tool)}",
+            style="dim",
+        )
+        self.console.print(line)
         self._refresh()
 
     def finish(self, report: RunReport) -> None:
@@ -372,6 +421,9 @@ def render_summary(
     counts.append(f"{summary['errors']} error(s)", style="yellow")
 
     body: list[RenderableType] = [header, counts]
+    approvals = report.approval_summary()
+    if approvals["requested"]:
+        body.append(_render_approvals(approvals))
     if report.results:
         table = Table(
             box=box.SIMPLE_HEAD,
@@ -421,6 +473,26 @@ def render_summary(
         border_style=border,
         expand=True,
     )
+
+
+def _render_approvals(counts: dict[str, int]) -> Text:
+    """Build the one-line human-approval tally for the run summary."""
+    line = Text()
+    line.append("Approvals ", style="bold")
+    line.append(f"{counts['requested']} requested", style="bold")
+    line.append(" · ")
+    line.append(f"{counts['granted']} granted", style="green")
+    scopes = [
+        f"{counts[key]} {label}"
+        for key, label in (("once", "once"), ("case", "case"), ("run", "run"))
+        if counts[key]
+    ]
+    if scopes:
+        line.append(f" ({', '.join(scopes)})", style="dim")
+    if counts["denied"]:
+        line.append(" · ")
+        line.append(f"{counts['denied']} denied", style="red")
+    return line
 
 
 def print_summary(

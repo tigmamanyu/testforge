@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from webtest_agent.safety.approval import APPROVAL_POLICY_VERSION
 from webtest_agent.safety.redact import SecretRedactor
 from webtest_agent.telemetry.otel import (
     CaseTelemetry,
@@ -178,6 +179,58 @@ def test_finish_is_idempotent(tmp_path: Path) -> None:
 
     assert first == second
     assert second.read_text(encoding="utf-8") == text
+
+
+def test_an_approval_is_recorded_as_an_agentest_approval_span(
+    tmp_path: Path,
+) -> None:
+    _, case = make_case(tmp_path)
+
+    case.record_approval(
+        action="click",
+        granted=True,
+        approver="human:cli",
+        target="click text=Place order",
+        policy_version=APPROVAL_POLICY_VERSION,
+        reason="approved 'pay' once for this call",
+        kind="step_up",
+    )
+    case.finish(status="pass", reason="ok")
+
+    spans = spans_of(read_trace(case.path))
+    approval = next(span for span in spans if span["name"] == "agentest.approval")
+    attrs = decode_attributes(approval)
+    assert attrs["agentest.approval.action"] == "click"
+    assert attrs["agentest.approval.granted"] is True
+    assert attrs["agentest.approval.approver"] == "human:cli"
+    assert attrs["agentest.approval.target"] == "click text=Place order"
+    assert attrs["agentest.approval.policy_version"] == APPROVAL_POLICY_VERSION
+    assert attrs["agentest.approval.kind"] == "step_up"
+    # The standards reader branches on the span name, not on this attribute.
+    assert "gen_ai.operation.name" not in attrs
+
+
+def test_an_approval_span_redacts_the_target(tmp_path: Path) -> None:
+    _, case = make_case(tmp_path)
+
+    case.record_approval(
+        action="click",
+        granted=False,
+        approver="human:cli",
+        target="click text=Pay hunter2",
+        policy_version=APPROVAL_POLICY_VERSION,
+        reason="denied by the human operator",
+    )
+    case.finish(status="fail", reason="denied")
+
+    approval = next(
+        span
+        for span in spans_of(read_trace(case.path))
+        if span["name"] == "agentest.approval"
+    )
+    attrs = decode_attributes(approval)
+    assert "hunter2" not in json.dumps(attrs)
+    assert "{{TEST_PASSWORD}}" in attrs["agentest.approval.target"]
 
 
 def test_case_paths_are_safe_and_unique(tmp_path: Path) -> None:

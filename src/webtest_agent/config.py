@@ -2,10 +2,12 @@
 
 Values come from the process environment, with a local ``.env`` file as the
 lowest-precedence fallback. Only the keys documented in ``.env.example`` are
-read; everything else in the environment is ignored.
+read; everything else in the environment is ignored, except for ``SECRET_*``
+keys which become named placeholders (``SECRET_ADMIN_PASSWORD`` ->
+``{{ADMIN_PASSWORD}}``).
 
-Secrets (API key and test credentials) are held in :class:`~pydantic.SecretStr`
-so they do not appear in logs or ``repr`` output.
+Secrets (API key, test credentials and named secrets) are held in
+:class:`~pydantic.SecretStr` so they do not appear in logs or ``repr`` output.
 """
 
 from __future__ import annotations
@@ -18,6 +20,17 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
 from webtest_agent.models import validate_http_url
+
+# ``SECRET_<NAME>`` in the environment becomes the ``{{NAME}}`` placeholder in
+# specs, without adding a new Settings field every time a secret is introduced.
+SECRET_ENV_PREFIX = "SECRET_"
+_SECRET_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+# Names that already have a dedicated Settings field; a SECRET_* key may not
+# shadow them.
+BUILTIN_SECRET_NAMES: frozenset[str] = frozenset(
+    {"TEST_USERNAME", "TEST_PASSWORD", "GOOGLE_API_KEY"}
+)
 
 # Environment variable -> Settings field. Keeping this explicit means typos in
 # unrelated environment variables never leak into the settings object.
@@ -106,6 +119,9 @@ class Settings(BaseModel):
     test_username: SecretStr | None = None
     test_password: SecretStr | None = None
 
+    # ``SECRET_<NAME>`` keys, keyed by the placeholder name without braces.
+    extra_secrets: dict[str, SecretStr] = Field(default_factory=dict)
+
     allowed_hosts: list[str] = Field(default_factory=list)
 
     max_steps_per_test: int = Field(default=25, ge=1, le=200)
@@ -173,6 +189,31 @@ class Settings(BaseModel):
             for key, field in _ENV_TO_FIELD.items()
             if key in merged
         }
+
+        extra: dict[str, str] = {}
+        for key, value in merged.items():
+            if not key.startswith(SECRET_ENV_PREFIX):
+                continue
+            name = key[len(SECRET_ENV_PREFIX) :].upper()
+            if not _SECRET_NAME.fullmatch(name):
+                raise ConfigError(
+                    f"{key}: invalid secret name; use SECRET_<UPPER_NAME> "
+                    "such as SECRET_ADMIN_PASSWORD"
+                )
+            if not value.strip():
+                continue
+            if name in BUILTIN_SECRET_NAMES:
+                raise ConfigError(
+                    f"{key} conflicts with the built-in {name}; choose a different "
+                    "secret name"
+                )
+            if name in extra:
+                raise ConfigError(f"{key}: duplicate secret name {name}")
+            extra[name] = value
+
+        if extra:
+            data["extra_secrets"] = extra
+
         try:
             return cls.model_validate(data)
         except ValidationError as error:

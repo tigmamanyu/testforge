@@ -1,0 +1,112 @@
+{
+  "spec_id": "access-denial-to-admin-dashboard-for-normal-user",
+  "title": "Normal user is denied access to admin dashboard",
+  "base_url": "http://192.168.0.135:8080",
+  "model": "gemini-3.5-flash-lite",
+  "generated_count": 4,
+  "approved_count": 4,
+  "dropped_count": 0,
+  "dropped_case_ids": [],
+  "edited_case_ids": [],
+  "cases": [
+    {
+      "id": "tc-01-normal-user-direct-navigation-to-admin-d",
+      "title": "Normal user direct navigation to admin dashboard is denied",
+      "goal": "Verify that a signed-in normal user is redirected away from the admin dashboard to the home page.",
+      "preconditions": [
+        "Fresh browser session"
+      ],
+      "expected": [
+        "URL is http://192.168.0.135:8080/",
+        "Visible text is Discover amazing products",
+        "Not visible text is Admin Dashboard"
+      ],
+      "data": {
+        "email": "{{TEST_USERNAME}}",
+        "password": "{{TEST_PASSWORD}}",
+        "admin_email": "{{TEST_ADMIN_USERNAME}}",
+        "admin_password": "{{TEST_ADMIN_PASSWORD}}"
+      },
+      "tags": [
+        "smoke",
+        "auth",
+        "access-control",
+        "negative"
+      ]
+    },
+    {
+      "id": "tc-02-normal-user-navigation-hides-admin-dashb",
+      "title": "Normal user navigation hides admin dashboard link",
+      "goal": "Verify that a signed-in normal user does not see any link to the admin dashboard in the navigation.",
+      "preconditions": [
+        "Fresh browser session"
+      ],
+      "expected": [
+        "URL is http://192.168.0.135:8080/",
+        "Visible text is Discover amazing products",
+        "Not visible text is Admin Dashboard"
+      ],
+      "data": {
+        "email": "{{TEST_USERNAME}}",
+        "password": "{{TEST_PASSWORD}}",
+        "admin_email": "{{TEST_ADMIN_USERNAME}}",
+        "admin_password": "{{TEST_ADMIN_PASSWORD}}"
+      },
+      "tags": [
+        "smoke",
+        "auth",
+        "access-control",
+        "boundary"
+      ]
+    },
+    {
+      "id": "tc-03-admin-user-direct-navigation-to-admin-da",
+      "title": "Admin user direct navigation to admin dashboard succeeds",
+      "goal": "Verify that a signed-in admin user can successfully access the admin dashboard.",
+      "preconditions": [
+        "Fresh browser session"
+      ],
+      "expected": [
+        "URL is http://192.168.0.135:8080/admin/dashboard",
+        "Visible text is Admin Dashboard"
+      ],
+      "data": {
+        "email": "{{TEST_ADMIN_USERNAME}}",
+        "password": "{{TEST_ADMIN_PASSWORD}}",
+        "admin_email": "{{TEST_ADMIN_USERNAME}}",
+        "admin_password": "{{TEST_ADMIN_PASSWORD}}"
+      },
+      "tags": [
+        "smoke",
+        "auth",
+        "access-control",
+        "positive"
+      ]
+    },
+    {
+      "id": "tc-04-unauthenticated-visitor-direct-navigatio",
+      "title": "Unauthenticated visitor direct navigation to admin dashboard is denied",
+      "goal": "Verify that a visitor who is not signed in is redirected away from the admin dashboard to the home page.",
+      "preconditions": [
+        "Fresh browser session"
+      ],
+      "expected": [
+        "URL is http://192.168.0.135:8080/",
+        "Visible text is Discover amazing products",
+        "Not visible text is Admin Dashboard"
+      ],
+      "data": {
+        "email": "{{TEST_USERNAME}}",
+        "password": "{{TEST_PASSWORD}}",
+        "admin_email": "{{TEST_ADMIN_USERNAME}}",
+        "admin_password": "{{TEST_ADMIN_PASSWORD}}"
+      },
+      "tags": [
+        "smoke",
+        "auth",
+        "access-control",
+        "negative"
+      ]
+    }
+  ]
+}

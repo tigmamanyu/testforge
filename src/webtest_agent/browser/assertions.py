@@ -87,6 +87,7 @@ class Assertions:
         make exact URL equality brittle. Use ``regex`` for path patterns.
         """
         started = time.perf_counter()
+        expected = self._substitute(expected)
         invalid = _validate_mode(mode, expected)
         if invalid is not None:
             return self._result("assert_url", False, invalid, started=started, error=invalid)
@@ -170,6 +171,7 @@ class Assertions:
         for patterns.
         """
         started = time.perf_counter()
+        expected = self._substitute(expected)
         invalid = _validate_mode(mode, expected)
         if invalid is not None:
             return self._result("assert_text", False, invalid, started=started, error=invalid)
@@ -217,6 +219,52 @@ class Assertions:
         passed, evidence, error = self._poll(check, timeout_ms)
         return self._result("assert_count", passed, evidence, started=started, error=error)
 
+    def assert_checked(
+        self,
+        selector: str,
+        expected: bool = True,
+        *,
+        timeout_ms: int | None = None,
+    ) -> AssertionResult:
+        """Check the checked state of checkbox or radio elements.
+
+        ``expected=True`` (the default) passes when at least one matching
+        element is checked; ``expected=False`` passes only when none are. A
+        selector that matches nothing is a normal failed assertion, but a
+        selector that matches only non-checkable elements is a tool error:
+        Playwright cannot report a checked state for them.
+        """
+        if not isinstance(expected, bool):
+            raise ValueError("expected must be a boolean")
+        started = time.perf_counter()
+
+        def check() -> tuple[bool, str, str | None]:
+            try:
+                locator = to_locator(self.session.page, selector)
+                count = locator.count()
+                if count == 0:
+                    return False, self._clip(f"no element matches {selector!r}"), None
+                states = _checked_states(locator, count)
+                if not states:
+                    return (
+                        False,
+                        self._clip(f"could not check {selector!r}"),
+                        f"{selector!r} does not match a checkbox or radio button",
+                    )
+                checked = sum(states)
+                passed = (checked > 0) == expected
+                wanted = "at least one checked" if expected else "none checked"
+                evidence = (
+                    f"{checked} of {len(states)} matching element(s) checked "
+                    f"for {selector!r} (expected {wanted})"
+                )
+                return passed, self._clip(evidence), None
+            except PlaywrightError as error:
+                return False, self._clip(f"could not check {selector!r}"), short_error(error)
+
+        passed, evidence, error = self._poll(check, timeout_ms)
+        return self._result("assert_checked", passed, evidence, started=started, error=error)
+
     def _poll(
         self,
         check: Callable[[], tuple[bool, str, str | None]],
@@ -233,6 +281,10 @@ class Assertions:
             if passed or error is not None or time.perf_counter() >= deadline:
                 return passed, evidence, error
             time.sleep(_POLL_INTERVAL_S)
+
+    def _substitute(self, text: str) -> str:
+        """Expand known ``{{NAME}}`` placeholders before matching."""
+        return self.redactor.substitute(text) if self.redactor is not None else text
 
     def _clip(self, text: str) -> str:
         """Redact before clipping so a long secret cannot leave a fragment."""
@@ -277,6 +329,17 @@ def _first_visible(locator: Locator, count: int) -> tuple[bool, str]:
         except PlaywrightError:
             continue
     return False, ""
+
+
+def _checked_states(locator: Locator, count: int) -> list[bool]:
+    """Return each match's checked state, skipping non-checkable elements."""
+    states: list[bool] = []
+    for index in range(count):
+        try:
+            states.append(locator.nth(index).is_checked())
+        except PlaywrightError:
+            continue
+    return states
 
 
 def _validate_mode(mode: str, pattern: str) -> str | None:

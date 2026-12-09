@@ -23,6 +23,12 @@ from webtest_agent.browser.session import BrowserSession
 from webtest_agent.models import StepResult, Story
 from webtest_agent.models import TestCase as CaseModel
 from webtest_agent.models import TestStatus as Status
+from webtest_agent.safety.approval import (
+    ApprovalDecision,
+    ApprovalLedger,
+    ApprovalRequest,
+    RunAbortedError,
+)
 from webtest_agent.safety.guardrails import Guardrails
 from webtest_agent.safety.redact import (
     PLACEHOLDER_PASSWORD,
@@ -101,6 +107,18 @@ def guardrails_for(fixture_base_url: str) -> Guardrails:
     )
 
 
+class _ScriptedApprover:
+    """Return scripted decisions and keep the requests it was shown."""
+
+    def __init__(self, *decisions: ApprovalDecision) -> None:
+        self.decisions = list(decisions)
+        self.requests: list[ApprovalRequest] = []
+
+    def decide(self, request: ApprovalRequest) -> ApprovalDecision:
+        self.requests.append(request)
+        return self.decisions.pop(0)
+
+
 def single_outcome_case(case_id: str, expected: str) -> CaseModel:
     """A one-outcome case for tests that focus on the loop, not the evidence rule."""
     return CaseModel(
@@ -172,6 +190,33 @@ def test_graph_runs_a_login_case_end_to_end(
     assert "alice" not in str(result.evidence)
 
 
+def test_graph_dispatches_assert_checked(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    case = single_outcome_case(
+        "checked-1", "The Remember me checkbox is unchecked by default."
+    )
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("navigate", url="/login.html"),
+        model.call("assert_checked", selector="#remember", expected=False, outcome=1),
+        model.call("finish", verdict="pass", reason="The checkbox is unchecked."),
+    ]
+
+    result = run_test_case(
+        case,
+        session=browser_session,
+        model=model,
+        guardrails=guardrails_for(fixture_base_url),
+    )
+
+    assert result.status is Status.PASS
+    assert [step.tool for step in result.steps] == ["navigate", "assert_checked", "finish"]
+    assert all(step.ok for step in result.steps)
+    assert [item.assertion for item in result.evidence] == ["assert_checked"]
+    assert result.evidence[0].passed is True
+
+
 def test_premature_pass_is_rejected_until_every_outcome_has_evidence(
     browser_session: BrowserSession, fixture_base_url: str
 ) -> None:
@@ -228,6 +273,62 @@ def test_off_host_navigation_is_guarded_and_can_end_in_a_fail(
     assert result.steps[0].ok is False
     assert "blocked" in (result.steps[0].error or "").lower()
     assert browser_session.current_url in (None, "about:blank")
+
+
+def test_a_denied_click_is_fed_back_and_a_retry_is_refused_without_a_new_prompt(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    approver = _ScriptedApprover(ApprovalDecision(False))
+    ledger = ApprovalLedger(approver=approver)
+    guardrails = Guardrails(
+        [urlsplit(fixture_base_url).netloc], ledger=ledger, redactor=REDACTOR
+    )
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("click", selector="text=Delete account"),
+        model.call("click", selector="text=Delete account"),
+        model.call(
+            "finish",
+            verdict="fail",
+            reason="The destructive action was denied by the human operator.",
+        ),
+    ]
+
+    result = run_test_case(
+        LOGIN_CASE,
+        session=browser_session,
+        model=model,
+        guardrails=guardrails,
+    )
+
+    assert result.status is Status.FAIL
+    assert len(approver.requests) == 1
+    assert "denied by human" in (result.steps[0].error or "")
+    assert "already denied" in (result.steps[1].error or "")
+    assert [record.granted for record in ledger.records] == [False]
+
+
+def test_an_abort_escapes_the_agent_loop(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    class AbortingApprover:
+        def decide(self, request: object) -> ApprovalDecision:
+            raise RunAbortedError("aborted by the human operator")
+
+    model = ScriptedModel([])
+    model.responses = [model.call("click", selector="text=Pay now")]
+
+    with pytest.raises(RunAbortedError):
+        run_test_case(
+            LOGIN_CASE,
+            session=browser_session,
+            model=model,
+            guardrails=Guardrails(
+                [urlsplit(fixture_base_url).netloc],
+                ledger=ApprovalLedger(approver=AbortingApprover()),
+                redactor=REDACTOR,
+            ),
+        )
 
 
 def test_provider_failure_is_reported_as_an_error(

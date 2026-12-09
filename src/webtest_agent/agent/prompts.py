@@ -13,7 +13,7 @@ or an API key. The builders accept an optional
 :class:`~webtest_agent.safety.redact.SecretRedactor` and redact the finished
 text; a secret that slipped into a test-data file therefore still cannot reach
 the model. Real credentials are never rendered: the brief shows the
-``{{TEST_*}}`` placeholders that browser tools substitute at typing time.
+``{{NAME}}`` placeholders that browser tools substitute at typing time.
 """
 
 from __future__ import annotations
@@ -51,6 +51,7 @@ ASSERTION_TOOL_NAMES: Final = (
     "assert_not_visible",
     "assert_text",
     "assert_count",
+    "assert_checked",
 )
 
 DEFAULT_MAX_HISTORY_ENTRIES: Final = 12
@@ -83,25 +84,26 @@ no extra words between them.
 assume an action worked.
 - If a tool returns an error, change your approach. Do not repeat an identical \
 failing call more than twice.
-- Never replay a page action that already succeeded: a second navigate, click or \
-press_key with the same arguments is refused, because repeating a side effect is \
-a defect. If a click changed nothing, assert what is on screen or act on a \
-different element instead of clicking again. If a page action *failed*, you may \
-retry it once, then change your approach. Repeating an assertion or wait_for is \
-fine.
 - If content is still rendering, use assert_* with timeout_ms or wait_for rather \
 than guessing or clicking blind.
 - If the PAGE (ARIA) section is marked truncated, the rest of the page is hidden \
 from you; use targeted selectors or assertions instead of assuming an element is \
 absent.
 - Never ask questions. No human is available while a test runs.
+- A destructive action (delete, pay, send) may be gated for a human operator; \
+that decision is never yours. If a call is refused with "denied by human", the \
+refusal is final for that call: do not retry it, do not rephrase the same action \
+to get around it, and never claim you approved it. Assert what is already on \
+screen, or finish with verdict "fail" and say the action was denied.
 
 TOOLS
 - Page actions: navigate, click, fill, select, press_key, wait_for.
 - navigate accepts an absolute URL on an allowed host or a path relative to the \
 base URL.
 - Evidence: assert_url, assert_visible, assert_not_visible, assert_text, \
-assert_count.
+assert_count, assert_checked.
+- Use assert_checked for checkboxes and radios: expected=true (the default) \
+proves a match is checked, expected=false proves none of the matches is.
 - screenshot saves a file for the harness and is not visible to you; do not call \
 it.
 
@@ -131,9 +133,10 @@ what went wrong.
 step limit forces the run to stop.
 
 SAFETY
-- Credentials are placeholders: {{TEST_USERNAME}} and {{TEST_PASSWORD}}. Pass \
-the placeholder text to fill; the tool substitutes the real value. Never type, \
-guess or print a real credential, and never put one in reason or an argument.
+- Test data may contain {{NAME}} placeholders, for example {{TEST_USERNAME}}, \
+{{TEST_PASSWORD}} or {{ADMIN_PASSWORD}}. Pass the placeholder text exactly as \
+shown; the tool substitutes the real value at typing time. Never type, guess or \
+print a real credential, and never put one in reason or an argument.
 - Stay on the allowed hosts shown in the brief. Off-host navigation is blocked.
 - Destructive actions (delete, pay, send, publish, ...) are blocked by design. \
 If the test cannot be completed without one, finish with "fail" and say so; do \
@@ -229,7 +232,7 @@ def format_test_data(
 ) -> str:
     """Render test data as ``- key: value`` lines.
 
-    Values keep their ``{{TEST_*}}`` placeholders; browser tools substitute the
+    Values keep their ``{{NAME}}`` placeholders; browser tools substitute the
     real secrets only at typing time. Each value is clipped so one oversized
     entry cannot dominate the prompt.
     """

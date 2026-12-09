@@ -1,0 +1,50 @@
+# specs/checkout_without_delivery_address.yaml
+id: checkout-without-delivery-address
+title: Order is rejected when the delivery address step is skipped
+base_url: ${BASE_URL}
+start_path: ${BASE_URL}/login
+
+user_story: |
+  As the application owner
+  I want an order without a delivery address to be rejected, even if the user
+  skips the address page by entering the payment URL directly
+  So that no order can be placed without a delivery address
+
+preconditions:
+  - A normal user account is registered
+  - The user's cart already contains at least one product, saved to the account
+  - No delivery address is selected by default for this user
+  - The test starts in a fresh browser session (nobody signed in)
+
+acceptance_criteria:
+  - id: ac-1
+    criterion: >
+      Follow these steps in order.
+      1. Sign in as the normal user.
+      2. Go to ${BASE_URL}/cart and confirm the cart is not empty.
+      3. Click "Proceed To Checkout" and confirm the URL is ${BASE_URL}/checkout/address.
+      4. Do not select or add any address. Navigate directly to ${BASE_URL}/checkout/payment.
+      5. Confirm "Cash On Delivery" is selected. Select it if it is not.
+      6. Click "Place order".
+      The order is rejected with the message
+      "Delivery address is missing. Please select your address again."
+    expect:
+      url_path: ${BASE_URL}/checkout/payment
+      visible: "Delivery address is missing. Please select your address again."
+
+test_data:
+  email: "{{TEST_USERNAME}}"
+  password: "{{TEST_PASSWORD}}"
+
+hints:
+  generation: Create exactly one test case containing all the steps in order. Do not add variations.
+  known_routes:
+    login: ${BASE_URL}/login
+    cart: ${BASE_URL}/cart
+    checkout_address: ${BASE_URL}/checkout/address
+    checkout_payment: ${BASE_URL}/checkout/payment
+  out_of_scope:
+    - adding products to the cart, adding or editing addresses
+    - payment methods other than Cash On Delivery
+
+tags: [checkout, validation, negative]

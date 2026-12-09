@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
 
-from webtest_agent.config import ConfigError, Settings, read_env_file
+from webtest_agent.config import (
+    SECRET_ENV_PREFIX,
+    ConfigError,
+    Settings,
+    read_env_file,
+)
 
 ENV_KEYS = (
     "GOOGLE_API_KEY",
@@ -28,6 +34,8 @@ def isolated_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.chdir(tmp_path)
     for key in ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
+    for key in [name for name in os.environ if name.startswith(SECRET_ENV_PREFIX)]:
+        monkeypatch.delenv(key, raising=False)
     return tmp_path
 
 
@@ -42,6 +50,7 @@ def test_defaults_are_applied_when_nothing_is_set(isolated_cwd: Path) -> None:
     assert settings.google_api_key is None
     assert settings.gemini_model is None
     assert settings.base_url is None
+    assert settings.extra_secrets == {}
     assert settings.allowed_hosts == []
     assert settings.max_steps_per_test == 25
     assert settings.step_timeout_s == 15.0
@@ -215,6 +224,69 @@ def test_secrets_are_masked_in_repr_and_json(isolated_cwd: Path) -> None:
     assert "hunter2" not in repr(settings)
     assert "super-secret-key" not in settings.model_dump_json()
     assert "hunter2" not in settings.model_dump_json()
+
+
+def test_secret_keys_populate_extra_secrets(isolated_cwd: Path) -> None:
+    settings = Settings.from_env(
+        env={"SECRET_ADMIN_PASSWORD": "s3cret-value", "SECRET_REGISTRATION_PIN": "4821"}
+    )
+
+    assert set(settings.extra_secrets) == {"ADMIN_PASSWORD", "REGISTRATION_PIN"}
+    assert (
+        settings.extra_secrets["ADMIN_PASSWORD"].get_secret_value() == "s3cret-value"
+    )
+
+
+def test_secret_keys_are_read_from_the_dotenv_file(isolated_cwd: Path) -> None:
+    write_env(isolated_cwd / ".env", "SECRET_REGISTRATION_PIN=4821\n")
+
+    settings = Settings.from_env(env={})
+
+    assert (
+        settings.extra_secrets["REGISTRATION_PIN"].get_secret_value() == "4821"
+    )
+
+
+def test_secret_names_are_normalised_to_uppercase(isolated_cwd: Path) -> None:
+    settings = Settings.from_env(env={"SECRET_admin_password": "s3cret-value"})
+
+    assert (
+        settings.extra_secrets["ADMIN_PASSWORD"].get_secret_value() == "s3cret-value"
+    )
+
+
+def test_empty_secret_values_are_skipped(isolated_cwd: Path) -> None:
+    settings = Settings.from_env(env={"SECRET_ADMIN_PASSWORD": "   "})
+
+    assert settings.extra_secrets == {}
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"SECRET_1BAD": "value"},
+        {"SECRET_": "value"},
+        {"SECRET_TEST_PASSWORD": "value"},
+        {"SECRET_GOOGLE_API_KEY": "value"},
+        {"SECRET_FOO": "one", "SECRET_Foo": "two"},
+    ],
+)
+def test_invalid_secret_keys_raise_a_readable_config_error(
+    isolated_cwd: Path, env: dict[str, str]
+) -> None:
+    with pytest.raises(ConfigError) as excinfo:
+        Settings.from_env(env=env)
+
+    message = str(excinfo.value)
+    assert any(key in message for key in env)
+    assert "value" not in message
+
+
+def test_extra_secret_values_are_masked_in_repr_and_json(isolated_cwd: Path) -> None:
+    settings = Settings.from_env(env={"SECRET_ADMIN_PASSWORD": "super-secret-value"})
+
+    assert "super-secret-value" not in repr(settings)
+    assert "super-secret-value" not in settings.model_dump_json()
 
 
 def test_require_helpers_explain_missing_values(isolated_cwd: Path) -> None:
