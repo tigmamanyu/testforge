@@ -33,7 +33,7 @@ from webtest_agent.reporting.approval_prompt import LiveController, _stdin_is_tt
 from webtest_agent.safety.human import HumanActionDecision, HumanActionRequest
 from webtest_agent.safety.redact import SecretRedactor
 
-HUMAN_ACTION_CHOICES = ("yes", "no")
+HUMAN_ACTION_CHOICES = ("y", "yes", "done", "n", "no")
 DEFAULT_HUMAN_ACTION_CHOICE = "no"
 HUMAN_ACTION_MENU = "[y] yes, I did it   [n] no, I did not"
 DONE_ANSWERS = frozenset({"y", "yes", "done"})

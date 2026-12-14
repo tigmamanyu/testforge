@@ -4,7 +4,7 @@ This file is the shared handoff between sessions. **Read it first, update it
 last.** Each implementation session runs one task file, keeps the repository
 green, and leaves a 1–2 line note here.
 
-Plan: `plans/human-and-assertions/OVERVIEW.md`.
+Plan: `docs/plans/human-and-assertions/OVERVIEW.md`.
 
 ## Rules for every session
 
@@ -67,6 +67,12 @@ session must know, and any manual check result.
   only (still no headers/bodies). The vendor create spec now proves
   `POST /products/` returned 201. Targeted unit/integration tests pass; the two
   pre-existing repeat-guard tests stay red.
+# STATUS
+
+- TASK-12 (positive network watches): `network_watch` entries now carry `expect: present|absent` (default `absent`) and an optional `status` for present entries. Added `assert_request` (with request-status capture through Playwright's `response` event) alongside `assert_no_request`; wired schemas, prompts, `agent_meta/tools.json`, and the vendor create spec. Targeted unit/integration tests pass; the same 2 pre-existing graph failures remain.
+- TASK-11 (end-to-end vendor check): Added `tests/integration/test_vendor_product_end_to_end.py` (scripted model, no live LLM/human) covering happy-path AC1–AC6, a negative POST-observed control (`approvals=["send"]` to let the real POST occur), and an undeclared-pattern allowlist guard. `pytest tests/integration/test_vendor_product_end_to_end.py -q` and `ruff check` on the new file pass; full `pytest -q` still has the same 2 pre-existing failures noted above.
+- TASK-10 (vendor spec + fixtures): Fixed `specs/vendor_product_required_fields.yaml` to `user_story`/`criterion` keys, set `start_path: /login`, added `network_watch` (POST /vendor/products contains). Updated `tests/fixtures/site/login.html` to honor `?next=` (only when starts with `/`). Added loader tests; `pytest tests/unit/test_spec_loader.py tests/unit/test_models.py -q` passes. Full `pytest -q` currently shows the same 2 pre-existing failures as TASK-09 noted.
+- TASK-09 (CLI human prompt wiring): Wired `human_prompt` through `cli.run` -> `run_cases` -> `TestRunner` -> `run_test_case`; interactive runs use `ConsoleHumanActionPrompt`, `--non-interactive` uses `NonInteractiveHumanActionPrompt`. Targeted TASK-09 tests pass; full `pytest -q` still has 2 unrelated pre-existing failures (`test_repeated_identical_click_is_refused`, `test_repeated_navigation_is_refused`).
 - **TASK-08 done** — `wait_for_human` is in `BROWSER_TOOL_NAMES`, the graph
   schema/dispatch, `_action_summary`, `NON_IDEMPOTENT_TOOL_NAMES`,
   `agent_meta/tools.json`, and `NON_RETRYABLE_ERROR_MARKERS` (`human reported`);

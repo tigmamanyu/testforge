@@ -43,16 +43,23 @@ class BrowserSessionError(RuntimeError):
 
 
 def short_error(error: BaseException) -> str:
-    """Return the first non-empty line of an error, trimmed to a sane length.
+    """Return the error's headline and a short Playwright call-log excerpt.
 
-    Playwright errors include a multi-line call log; the step stream and JSON
-    reports only need the actionable first line.
+    Playwright's call log explains which actionability condition timed out.
+    Keep only a few lines so step records remain concise.
     """
-    for line in str(error).splitlines():
-        candidate = line.strip()
-        if candidate:
-            return candidate[:300]
-    return type(error).__name__
+    lines = [line.strip() for line in str(error).splitlines() if line.strip()]
+    if not lines:
+        return type(error).__name__
+
+    message = [lines[0][:300]]
+    try:
+        call_log = lines.index("Call log:")
+    except ValueError:
+        return message[0]
+
+    message.extend(lines[call_log : call_log + 4])
+    return "\n".join(message)[:800]
 
 
 @dataclass(slots=True)

@@ -223,7 +223,23 @@ class BrowserTools:
         page = self.session.page
 
         def action() -> dict[str, Any]:
-            to_locator(page, selector).first.click()
+            locator = to_locator(page, selector).first
+            # Keep the element around long enough to know whether this click
+            # submits a form. Client-side form handlers often start a request
+            # and redirect only after it completes; Locator.click() itself only
+            # waits for a navigation that has already started.
+            submits_form = locator.evaluate(
+                "element => Boolean(element.closest('form'))"
+            )
+            previous_url = page.url
+            locator.click()
+            if submits_form and page.url == previous_url:
+                try:
+                    page.wait_for_load_state("networkidle", timeout=1000)
+                except PlaywrightError:
+                    # A page may keep background requests open. The click is
+                    # still valid; return the current page for the next observe.
+                    pass
             return {"title": page.title()}
 
         return self._enforce_final_url(self._execute(action))
