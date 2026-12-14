@@ -269,3 +269,36 @@ def test_models_serialise_enums_as_plain_strings() -> None:
     result = make_result("tc-1", models.TestStatus.PASS)
 
     assert result.model_dump(mode="json")["status"] == "pass"
+
+
+def test_network_watch_normalises_method_and_strips() -> None:
+    watch = models.NetworkWatch.model_validate(
+        {"method": " post ", "url_pattern": " /vendor/products ", "mode": "contains"}
+    )
+
+    assert watch.method == "POST"
+    assert watch.url_pattern == "/vendor/products"
+    assert watch.mode == "contains"
+
+
+def test_network_watch_rejects_invalid_mode_and_regex() -> None:
+    with pytest.raises(ValidationError, match="mode"):
+        models.NetworkWatch.model_validate({"method": "POST", "url_pattern": "/x", "mode": "glob"})
+
+    with pytest.raises(ValidationError, match="invalid url_pattern regex"):
+        models.NetworkWatch.model_validate({"method": "POST", "url_pattern": "(", "mode": "regex"})
+
+
+def test_story_accepts_network_watch_and_human_actions_in_order() -> None:
+    story = make_story(
+        network_watch=[
+            {"method": "POST", "url_pattern": "/vendor/products", "description": "no create"},
+            {"method": "put", "url_pattern": "/vendor/products", "mode": "equals"},
+        ],
+        human_actions=["Attach a product image from disk.", "Upload the file."],
+    )
+
+    assert [watch.method for watch in story.network_watch] == ["POST", "PUT"]
+    assert story.network_watch[0].description == "no create"
+    assert story.network_watch[1].mode == "equals"
+    assert story.human_actions == ["Attach a product image from disk.", "Upload the file."]

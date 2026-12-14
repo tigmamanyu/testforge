@@ -23,7 +23,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
-from webtest_agent.models import TestCase
+from webtest_agent.models import NetworkWatch, TestCase
 from webtest_agent.safety.redact import SecretRedactor
 
 if TYPE_CHECKING:
@@ -43,6 +43,7 @@ BROWSER_TOOL_NAMES: Final = (
     "select",
     "press_key",
     "wait_for",
+    "wait_for_human",
     "screenshot",
 )
 ASSERTION_TOOL_NAMES: Final = (
@@ -52,6 +53,8 @@ ASSERTION_TOOL_NAMES: Final = (
     "assert_text",
     "assert_count",
     "assert_checked",
+    "assert_validation_message",
+    "assert_no_request",
 )
 
 DEFAULT_MAX_HISTORY_ENTRIES: Final = 12
@@ -89,7 +92,13 @@ than guessing or clicking blind.
 - If the PAGE (ARIA) section is marked truncated, the rest of the page is hidden \
 from you; use targeted selectors or assertions instead of assuming an element is \
 absent.
-- Never ask questions. No human is available while a test runs.
+- Never ask the human for clarification or for a decision you can make yourself.
+- wait_for_human is only for an action listed under HUMAN-ONLY ACTIONS in the \
+brief, or for a browser-native dialog no tool can operate (file chooser, MFA, \
+CAPTCHA). Show one short instruction and nothing else.
+- After wait_for_human answers yes, look at the page again and prove the result \
+with an assert_* call. The answer itself is not evidence. If it answers no, the \
+case ends as an error, so do not retry it.
 - A destructive action (delete, pay, send) may be gated for a human operator; \
 that decision is never yours. If a call is refused with "denied by human", the \
 refusal is final for that call: do not retry it, do not rephrase the same action \
@@ -97,11 +106,12 @@ to get around it, and never claim you approved it. Assert what is already on \
 screen, or finish with verdict "fail" and say the action was denied.
 
 TOOLS
-- Page actions: navigate, click, fill, select, press_key, wait_for.
+- Page actions: navigate, click, fill, select, press_key, wait_for, \
+wait_for_human.
 - navigate accepts an absolute URL on an allowed host or a path relative to the \
 base URL.
 - Evidence: assert_url, assert_visible, assert_not_visible, assert_text, \
-assert_count, assert_checked.
+assert_count, assert_checked, assert_validation_message, assert_no_request.
 - Use assert_checked for checkboxes and radios: expected=true (the default) \
 proves a match is checked, expected=false proves none of the matches is.
 - screenshot saves a file for the harness and is not visible to you; do not call \
@@ -118,6 +128,17 @@ usually right; use "equals" for exact headings and "regex" for patterns.
 outcome it proves. An assertion without an outcome cannot count toward a pass.
 - Every numbered expected outcome in the test brief needs at least one passing \
 assertion before the test can pass.
+- assert_validation_message reads the browser's native validation message on \
+the focused form field; field=<selector> (optional) pins which field must be \
+focused.
+- assert_no_request(method, url_pattern) checks the request log since your \
+last page action. Use the exact method and URL pattern from the brief; never \
+invent a pattern.
+- Call assert_no_request immediately after the action that should not send \
+a request. wait_for and assert_* do not reset the window, but any new page \
+action does.
+- A validation message alone does not prove submission was blocked: pair it \
+with assert_url (the URL did not change), assert_text or assert_no_request.
 
 FINISHING
 - End the test by calling finish(verdict, reason). verdict is "pass" or "fail".
@@ -271,6 +292,8 @@ def build_case_prompt(
     known_routes: Mapping[str, str] | None = None,
     out_of_scope: Sequence[str] = (),
     allowed_hosts: Sequence[str] = (),
+    network_watch: Sequence[NetworkWatch] = (),
+    human_actions: Sequence[str] = (),
     redactor: SecretRedactor | None = None,
 ) -> str:
     """Render the test-case brief sent once at the start of a test.
@@ -310,6 +333,23 @@ def build_case_prompt(
         lines.extend(["", f"START PAGE: {start_url}"])
     if allowed_hosts:
         lines.extend(["", f"ALLOWED HOSTS: {', '.join(allowed_hosts)}"])
+    if network_watch:
+        lines.extend(
+            [
+                "",
+                "FORBIDDEN REQUESTS (use these exact values with assert_no_request):",
+            ]
+        )
+        for entry in network_watch:
+            description = entry.description.strip() or "must not be sent"
+            lines.append(
+                f"- method={entry.method} url_pattern={entry.url_pattern} "
+                f"mode={entry.mode} — {description}"
+            )
+    human_action_items = _dedupe_text(human_actions)
+    if human_action_items:
+        lines.extend(["", "HUMAN-ONLY ACTIONS (only wait_for_human may perform these):"])
+        lines.extend(f"- {action}" for action in human_action_items)
     if known_routes or out_of_scope:
         lines.extend(["", "HINTS:"])
         if known_routes:

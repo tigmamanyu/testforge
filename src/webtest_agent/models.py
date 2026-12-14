@@ -11,9 +11,10 @@ Two verdicts are intentionally kept apart: :class:`TestResult` (and therefore
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Annotated, Any, Self
+from typing import Annotated, Any, Literal, Self
 from urllib.parse import urljoin, urlsplit
 
 from pydantic import (
@@ -122,6 +123,36 @@ class Limits(_SpecModel):
     max_steps: int | None = Field(default=None, ge=1, le=200)
 
 
+class NetworkWatch(_SpecModel):
+    """A request the story says must not be sent for a negative assertion."""
+
+    method: NonEmptyStr
+    url_pattern: NonEmptyStr
+    mode: Literal["contains", "equals", "regex"] = "contains"
+    description: str = ""
+
+    @field_validator("method")
+    @classmethod
+    def _normalise_method(cls, value: str) -> str:
+        return value.strip().upper()
+
+    @field_validator("mode")
+    @classmethod
+    def _valid_mode(cls, value: str) -> str:
+        if value not in {"contains", "equals", "regex"}:
+            raise ValueError("mode must be contains, equals or regex")
+        return value
+
+    @model_validator(mode="after")
+    def _valid_pattern(self) -> NetworkWatch:
+        if self.mode == "regex":
+            try:
+                re.compile(self.url_pattern)
+            except re.error as error:
+                raise ValueError(f"invalid url_pattern regex: {error}") from error
+        return self
+
+
 class AcceptanceCriterion(_SpecModel):
     """One testable acceptance criterion from a story spec."""
 
@@ -141,6 +172,8 @@ class Story(_SpecModel):
     preconditions: list[str] = Field(default_factory=list)
     acceptance_criteria: Annotated[list[AcceptanceCriterion], Field(min_length=1)]
     test_data: dict[str, Any] = Field(default_factory=dict)
+    network_watch: list[NetworkWatch] = Field(default_factory=list)
+    human_actions: list[NonEmptyStr] = Field(default_factory=list)
     hints: Hints = Field(default_factory=Hints)
     limits: Limits = Field(default_factory=Limits)
     tags: list[str] = Field(default_factory=list)

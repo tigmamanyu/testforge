@@ -17,6 +17,7 @@ from webtest_agent.browser.session import (
     BrowserSessionConfig,
 )
 from webtest_agent.browser.tools import BrowserTools
+from webtest_agent.safety.human import HumanActionDecision, HumanActionRequest
 
 pytestmark = pytest.mark.integration
 
@@ -170,3 +171,32 @@ def test_sessions_do_not_share_cookies(
         with browser_manager.new_session(config) as second:
             second.page.goto(f"{fixture_base_url}/index.html")
             assert "probe=1" not in second.page.evaluate("document.cookie")
+
+
+class RecordingHumanPrompt:
+    """An interactive prompt that records requests and never touches a terminal."""
+
+    def __init__(self) -> None:
+        self.requests: list[HumanActionRequest] = []
+
+    @property
+    def interactive(self) -> bool:
+        return True
+
+    def ask(self, request: HumanActionRequest) -> HumanActionDecision:
+        self.requests.append(request)
+        return HumanActionDecision(done=True)
+
+
+def test_wait_for_human_refuses_a_headless_session(
+    browser_session: BrowserSession,
+) -> None:
+    prompt = RecordingHumanPrompt()
+    tools = BrowserTools(browser_session, human_prompt=prompt)
+
+    result = tools.wait_for_human("click upload")
+
+    assert result.ok is False
+    assert result.error is not None
+    assert "headed browser" in result.error
+    assert prompt.requests == []

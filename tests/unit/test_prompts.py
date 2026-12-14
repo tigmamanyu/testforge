@@ -63,6 +63,23 @@ def test_system_prompt_explains_how_to_write_selectors() -> None:
     assert "is a description, not a selector" in SYSTEM_PROMPT
 
 
+def test_system_prompt_warns_validation_message_is_not_proof() -> None:
+    assert "does not prove submission was blocked" in SYSTEM_PROMPT
+
+
+def test_system_prompt_covers_wait_for_human_without_asking_questions() -> None:
+    assert "wait_for_human" in SYSTEM_PROMPT
+    assert "No human is available" not in SYSTEM_PROMPT
+    assert "HUMAN-ONLY ACTIONS" in SYSTEM_PROMPT
+    assert "The answer itself is not evidence." in SYSTEM_PROMPT
+    assert "the case ends as an error" in SYSTEM_PROMPT
+    assert "wait_for_human" in BROWSER_TOOL_NAMES
+
+
+def test_system_prompt_keeps_the_no_request_window_across_waits() -> None:
+    assert "do not reset the window" in SYSTEM_PROMPT
+
+
 def test_system_prompt_can_be_redacted() -> None:
     redactor = SecretRedactor({"{{TEST_PASSWORD}}": "hunter2"})
 
@@ -273,3 +290,37 @@ def test_format_expected_outcomes_numbers_entries() -> None:
 
 def test_format_test_data_handles_empty_mapping() -> None:
     assert format_test_data({}) == "(none)"
+
+
+def test_case_prompt_renders_forbidden_requests_in_order() -> None:
+    prompt = build_case_prompt(
+        make_case(),
+        network_watch=[
+            models.NetworkWatch(method="POST", url_pattern="/vendor/products", description="no create"),
+            models.NetworkWatch(method="PUT", url_pattern="/vendor/products", mode="equals"),
+        ],
+    )
+
+    assert "FORBIDDEN REQUESTS (use these exact values with assert_no_request):" in prompt
+    first = prompt.index("- method=POST url_pattern=/vendor/products mode=contains")
+    second = prompt.index("- method=PUT url_pattern=/vendor/products mode=equals")
+    assert "no create" in prompt
+    assert "must not be sent" in prompt
+    assert first < second
+
+
+def test_case_prompt_omits_forbidden_requests_when_empty() -> None:
+    prompt = build_case_prompt(make_case())
+
+    assert "FORBIDDEN REQUESTS" not in prompt
+
+
+def test_case_prompt_renders_human_actions_and_omits_when_empty() -> None:
+    prompt = build_case_prompt(
+        make_case(),
+        human_actions=["Attach a product image from disk."],
+    )
+
+    assert "HUMAN-ONLY ACTIONS (only wait_for_human may perform these):" in prompt
+    assert "- Attach a product image from disk." in prompt
+    assert "HUMAN-ONLY ACTIONS" not in build_case_prompt(make_case())

@@ -5,6 +5,10 @@ The browser process is expensive to start, so it is owned by a
 :class:`BrowserSession`: a fresh context and page, so cookies, storage and
 navigation history never leak between tests (PLAN.md §6, M2).
 
+The locale is fixed (``en-US``) so Chromium's native validation messages are
+predictable. v1 supports Chromium with ``en-US`` only; there is no environment
+variable or CLI flag to change it.
+
 A ``BrowserSession`` can also run standalone (``with BrowserSession(config)``),
 which starts and stops a private manager. The harness uses the shared form::
 
@@ -67,6 +71,7 @@ class BrowserSessionConfig:
     viewport_height: int = 720
     trace_path: Path | None = None
     slow_mo_ms: int = 0
+    locale: str = "en-US"
 
     def __post_init__(self) -> None:
         if self.step_timeout_s <= 0:
@@ -75,6 +80,9 @@ class BrowserSessionConfig:
             raise ValueError("viewport dimensions must be greater than zero")
         if self.slow_mo_ms < 0:
             raise ValueError("slow_mo_ms must not be negative")
+        self.locale = self.locale.strip()
+        if not self.locale:
+            raise ValueError("locale must be a non-empty string")
         if self.base_url is not None:
             self.base_url = validate_http_url(self.base_url)
 
@@ -82,11 +90,21 @@ class BrowserSessionConfig:
 class BrowserManager:
     """Owns the Playwright driver and one Chromium process for a whole run."""
 
-    def __init__(self, *, headless: bool = True, slow_mo_ms: int = 0) -> None:
+    def __init__(
+        self,
+        *,
+        headless: bool = True,
+        slow_mo_ms: int = 0,
+        locale: str = "en-US",
+    ) -> None:
         if slow_mo_ms < 0:
             raise ValueError("slow_mo_ms must not be negative")
+        locale = locale.strip()
+        if not locale:
+            raise ValueError("locale must be a non-empty string")
         self.headless = headless
         self.slow_mo_ms = slow_mo_ms
+        self.locale = locale
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
 
@@ -109,6 +127,7 @@ class BrowserManager:
             browser = playwright.chromium.launch(
                 headless=self.headless,
                 slow_mo=self.slow_mo_ms,
+                args=[f"--lang={self.locale}"],
             )
         except PlaywrightError as error:
             if playwright is not None:
@@ -195,6 +214,7 @@ class BrowserSession:
             manager = BrowserManager(
                 headless=self.config.headless,
                 slow_mo_ms=self.config.slow_mo_ms,
+                locale=self.config.locale,
             )
             manager.start()
             self._manager = manager
@@ -214,7 +234,8 @@ class BrowserSession:
                 viewport={
                     "width": self.config.viewport_width,
                     "height": self.config.viewport_height,
-                }
+                },
+                locale=self.config.locale,
             )
             self._context = context
             timeout_ms = int(self.config.step_timeout_s * 1000)

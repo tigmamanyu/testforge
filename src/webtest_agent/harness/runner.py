@@ -73,6 +73,7 @@ NON_RETRYABLE_ERROR_MARKERS: Final[tuple[str, ...]] = (
     "no allowed hosts configured",
     "at least one allowed host",
     "aborted by human",
+    "human reported",
 )
 
 

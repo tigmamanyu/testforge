@@ -104,6 +104,8 @@ def finish_step() -> StepResult:
         ("GOOGLE_API_KEY is not set", False),
         ("No allowed hosts configured.", False),
         ("aborted by human", False),
+        ("human reported the action was not done: not done", False),
+        ("browser crashed", True),
     ],
 )
 def test_only_infrastructure_errors_are_retryable(

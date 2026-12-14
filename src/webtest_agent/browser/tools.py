@@ -11,8 +11,10 @@ the value so a password can never reach a step log or a trace attribute.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -25,6 +27,12 @@ from webtest_agent.safety.guardrails import (
     ActionDeniedError,
     Guardrails,
     GuardrailViolation,
+)
+from webtest_agent.safety.human import (
+    HumanActionDecision,
+    HumanActionPrompt,
+    HumanActionRequest,
+    NonInteractiveHumanActionPrompt,
 )
 from webtest_agent.safety.redact import SecretRedactor
 
@@ -58,6 +66,9 @@ class BrowserTools:
 
     Both are optional for the standalone M2 tests, but the harness wires them
     from ``Settings`` so a run cannot accidentally bypass them.
+
+    ``human_prompt`` is the terminal channel used by :meth:`wait_for_human`;
+    without one, a human-only action is refused instead of hanging in CI.
     """
 
     def __init__(
@@ -66,9 +77,11 @@ class BrowserTools:
         *,
         guardrails: Guardrails | None = None,
         redactor: SecretRedactor | None = None,
+        human_prompt: HumanActionPrompt | None = None,
     ) -> None:
         self.session = session
         self.guardrails = guardrails
+        self.human_prompt = human_prompt or NonInteractiveHumanActionPrompt()
         if redactor is not None:
             self.redactor = redactor
         elif guardrails is not None:
@@ -295,6 +308,161 @@ class BrowserTools:
             return {}
 
         return self._scrub(self._execute(action))
+
+    def wait_for_human(
+        self,
+        instruction: str,
+        *,
+        verify_selector: str | None = None,
+        verify_timeout_ms: int = 10_000,
+    ) -> ToolResult:
+        """Pause for an action only a human can perform in the headed browser.
+
+        The instruction is shown in the terminal; the human acts in the real
+        browser and answers ``yes``/``done`` or ``no``. The tool is not evidence:
+        the model must re-observe the page and assert the concrete result.
+
+        Human thinking time is excluded from the run timeout, but the step still
+        counts against the step cap. Headless and non-interactive runs refuse
+        immediately instead of waiting for a keyboard that is not there.
+        """
+        started = time.perf_counter()
+
+        def refused(error: str) -> ToolResult:
+            return self._scrub(
+                ToolResult(
+                    ok=False,
+                    url=self.session.current_url,
+                    error=error,
+                    duration_ms=round((time.perf_counter() - started) * 1000),
+                )
+            )
+
+        if not instruction.strip():
+            return refused("instruction must not be empty")
+        if self.session.config.headless:
+            return refused(
+                "wait_for_human needs a headed browser; rerun with HEADLESS=false"
+            )
+        if not self.human_prompt.interactive:
+            return refused(
+                "wait_for_human needs an interactive terminal; "
+                "human actions are disabled in this run"
+            )
+
+        request = HumanActionRequest(
+            instruction=instruction.strip(),
+            verify_hint=verify_selector,
+        )
+        decision = self._ask_human(request)
+        if not decision.done:
+            note = decision.note or "the human did not confirm the action"
+            return self._scrub(
+                ToolResult(
+                    ok=False,
+                    url=self.session.current_url,
+                    error=f"human reported the action was not done: {note}",
+                    duration_ms=round((time.perf_counter() - started) * 1000),
+                    data={"human_action": "no"},
+                )
+            )
+
+        if verify_selector is None:
+            return self._scrub(
+                ToolResult(
+                    ok=True,
+                    url=self.session.current_url,
+                    duration_ms=round((time.perf_counter() - started) * 1000),
+                    data={"human_action": "yes", "verified": False},
+                )
+            )
+
+        page = self.session.page
+        try:
+            locator = to_locator(page, verify_selector).first
+            remaining_ms = max(0, verify_timeout_ms)
+            visible = locator.is_visible()
+            while not visible and remaining_ms > 0:
+                step_ms = min(100, remaining_ms)
+                page.wait_for_timeout(step_ms)
+                remaining_ms -= step_ms
+                visible = locator.is_visible()
+        except (PlaywrightError, ValueError, OSError) as error:
+            return self._scrub(
+                ToolResult(
+                    ok=False,
+                    url=self.session.current_url,
+                    error=short_error(error),
+                    duration_ms=round((time.perf_counter() - started) * 1000),
+                    data={"human_action": "yes", "verified": False},
+                )
+            )
+
+        if not visible:
+            return self._scrub(
+                ToolResult(
+                    ok=False,
+                    url=self.session.current_url,
+                    error=f"human said done but {verify_selector!r} is not visible",
+                    duration_ms=round((time.perf_counter() - started) * 1000),
+                    data={"human_action": "yes", "verified": False},
+                )
+            )
+        return self._scrub(
+            ToolResult(
+                ok=True,
+                url=self.session.current_url,
+                duration_ms=round((time.perf_counter() - started) * 1000),
+                data={
+                    "human_action": "yes",
+                    "verified": True,
+                    "selector": verify_selector,
+                },
+            )
+        )
+
+    def _ask_human(self, request: HumanActionRequest) -> HumanActionDecision:
+        """Ask the terminal in a worker thread while Playwright keeps pumping.
+
+        A sync Playwright page only dispatches events during Playwright calls,
+        so the main thread must keep calling ``page.wait_for_timeout`` while the
+        human thinks. The worker never touches Playwright.
+        """
+        decisions: list[HumanActionDecision] = []
+
+        def run() -> None:
+            try:
+                decisions.append(self.human_prompt.ask(request))
+            except Exception as error:  # a prompt bug must not hang the case
+                decisions.append(
+                    HumanActionDecision(done=False, note=short_error(error))
+                )
+
+        worker = threading.Thread(
+            target=run, name="webtest-human-action", daemon=True
+        )
+        pause = (
+            self.guardrails.pause_clock()
+            if self.guardrails is not None
+            else nullcontext()
+        )
+        with pause:
+            worker.start()
+            while worker.is_alive():
+                try:
+                    self.session.page.wait_for_timeout(50)
+                except PlaywrightError:
+                    # The page closed while the human was deciding. Stop pumping;
+                    # the daemon thread is abandoned, never joined indefinitely.
+                    return HumanActionDecision(
+                        done=False, note="the page closed before the human answered"
+                    )
+            worker.join(timeout=0)
+        if not decisions:
+            return HumanActionDecision(
+                done=False, note="the human prompt returned no answer"
+            )
+        return decisions[0]
 
     def screenshot(self, path: str | Path, *, full_page: bool = False) -> ToolResult:
         """Save a PNG screenshot to ``path`` (parent folders are created)."""

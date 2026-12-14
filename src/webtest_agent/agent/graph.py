@@ -52,11 +52,12 @@ from webtest_agent.agent.state import (
     missing_outcomes,
 )
 from webtest_agent.browser.assertions import AssertionResult, Assertions
+from webtest_agent.browser.network import NetworkCapture
 from webtest_agent.browser.observe import PageObserver
 from webtest_agent.browser.session import BrowserSession, BrowserSessionError, short_error
 from webtest_agent.browser.tools import BrowserTools, ToolResult
 from webtest_agent.config import ConfigError, Settings
-from webtest_agent.models import StepResult, Story, TestCase, TestStatus
+from webtest_agent.models import NetworkWatch, StepResult, Story, TestCase, TestStatus
 from webtest_agent.safety.approval import RunAbortedError
 from webtest_agent.safety.guardrails import (
     ActionDeniedError,
@@ -65,6 +66,7 @@ from webtest_agent.safety.guardrails import (
     StepLimitExceededError,
     TimeLimitExceededError,
 )
+from webtest_agent.safety.human import HumanActionPrompt
 from webtest_agent.safety.redact import SecretRedactor
 from webtest_agent.telemetry.otel import (
     DEFAULT_PROVIDER,
@@ -85,6 +87,15 @@ KNOWN_TOOL_NAMES: Final[frozenset[str]] = (
     ACTION_TOOL_NAMES | ASSERTION_TOOL_NAMES | {FINISH_TOOL_NAME}
 )
 
+# Page actions that can send a network request. The graph marks the request log
+# immediately before one of these runs so `assert_no_request` only covers that
+# action and later. `wait_for` is deliberately absent: it is not an action and
+# must not reset the window. `wait_for_human` is listed because the human may
+# trigger a request, so the window starts before the human acts.
+_NETWORK_ACTION_TOOLS: Final[frozenset[str]] = frozenset(
+    {"navigate", "click", "fill", "select", "press_key", "wait_for_human"}
+)
+
 _WAIT_STATES: Final[frozenset[str]] = frozenset({"attached", "detached", "hidden", "visible"})
 _MATCH_MODES: Final[frozenset[str]] = frozenset({"contains", "equals", "regex"})
 _OUTCOME_DESCRIPTION: Final = (
@@ -96,7 +107,9 @@ _OUTCOME_DESCRIPTION: Final = (
 # hints in agent_meta/tools.json; `fill` and `select` set the value twice to the
 # same state, so they are idempotent. Used to remember which calls a human
 # explicitly denied so an identical retry is not re-prompted.
-NON_IDEMPOTENT_TOOL_NAMES: Final[frozenset[str]] = frozenset({"navigate", "click", "press_key"})
+NON_IDEMPOTENT_TOOL_NAMES: Final[frozenset[str]] = frozenset(
+    {"navigate", "click", "press_key", "wait_for_human"}
+)
 
 # A transient provider failure (503/429/timeout) is retried inside the step so
 # an infrastructure blip does not throw away a whole case attempt. The harness
@@ -226,6 +239,23 @@ def tool_schemas() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "wait_for_human",
+            "description": (
+                "Ask the human to perform one browser action no tool can do, such as a "
+                "native file chooser, MFA or a CAPTCHA. Show a single short "
+                "instruction. After a yes, re-observe the page and assert the result."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "instruction": {"type": "string"},
+                    "verify_selector": {"type": "string"},
+                    "verify_timeout_ms": {"type": "integer", "minimum": 0},
+                },
+                "required": ["instruction"],
+            },
+        },
+        {
             "name": "assert_url",
             "description": "Assert the current URL contains, equals or matches a pattern.",
             "parameters": {
@@ -316,6 +346,43 @@ def tool_schemas() -> list[dict[str, Any]]:
                     "outcome": outcome,
                 },
                 "required": ["selector", "outcome"],
+            },
+        },
+        {
+            "name": "assert_validation_message",
+            "description": (
+                "Assert the browser's native validation message on the focused form "
+                "field. field=<selector> optionally pins which field must be focused."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "expected": {"type": "string"},
+                    "field": {"type": "string"},
+                    "mode": match_mode,
+                    "timeout_ms": timeout,
+                    "outcome": outcome,
+                },
+                "required": ["expected", "outcome"],
+            },
+        },
+        {
+            "name": "assert_no_request",
+            "description": (
+                "Assert that no request with the given method and URL pattern was "
+                "observed since your last page action. Call it immediately after the "
+                "action that should not send a request."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "method": {"type": "string"},
+                    "url_pattern": {"type": "string"},
+                    "mode": match_mode,
+                    "timeout_ms": timeout,
+                    "outcome": outcome,
+                },
+                "required": ["method", "url_pattern", "outcome"],
             },
         },
         {
@@ -502,6 +569,7 @@ class _Runtime:
     expected: list[str]
     case_prompt: str
     on_step: StepListener | None
+    network_watch: tuple[NetworkWatch, ...] = ()
     telemetry: CaseTelemetry | None = None
     model_name: str | None = None
     provider_name: str = DEFAULT_PROVIDER
@@ -526,6 +594,7 @@ class _ToolOutcome:
     duration_ms: int = 0
     evidence: Evidence | None = None
     denied: bool = False
+    human_declined: bool = False
 
 
 @dataclass(slots=True)
@@ -911,6 +980,15 @@ def build_agent_graph(runtime: _Runtime) -> CompiledStateGraph:
             update["blocked_actions"] = [action_signature(call)]
         if outcome.evidence is not None:
             update["evidence"] = [outcome.evidence]
+        if outcome.human_declined:
+            reason = outcome.error or "human reported the action was not done"
+            update.update(
+                {
+                    "done": True,
+                    "status": TestStatus.ERROR,
+                    "reason": runtime.redactor.redact(reason),
+                }
+            )
         emit(step)
         return update
 
@@ -956,10 +1034,12 @@ def run_test_case(
     settings: Settings | None = None,
     tools: BrowserTools | None = None,
     assertions: Assertions | None = None,
+    network: NetworkCapture | None = None,
     observer: PageObserver | None = None,
     guardrails: Guardrails | None = None,
     prompt_config: PromptConfig | None = None,
     redactor: SecretRedactor | None = None,
+    human_prompt: HumanActionPrompt | None = None,
     on_step: StepListener | None = None,
     telemetry: CaseTelemetry | None = None,
     max_model_retries: int = DEFAULT_MODEL_RETRIES,
@@ -972,6 +1052,12 @@ def run_test_case(
     ``assertions`` are omitted they are wired with the same guardrails and
     redactor. The model defaults to :func:`build_chat_model`.
 
+    Unless ``assertions`` is supplied, a :class:`NetworkCapture` is created
+    before the first observation and shared with the default ``Assertions``, so
+    ``assert_no_request`` can see every request from the first action. The
+    capture is not closed here: the session owns the page, and
+    :meth:`NetworkCapture.close` only stops its own recording.
+
     ``max_model_retries`` extra attempts are made when the provider fails
     transiently (503/429/timeout), waiting ``model_retry_backoff_s`` and then
     doubling it. Tests pass ``0`` so they never sleep.
@@ -979,6 +1065,10 @@ def run_test_case(
     When ``story`` is supplied, its ``preconditions``, ``hints`` and
     ``start_path`` are added to the case brief, and the browser is opened on
     ``start_path`` before the first observation.
+
+    ``human_prompt`` is the terminal channel a human-only action uses. With no
+    prompt the default tools refuse ``wait_for_human``, so the case cannot use
+    it; a caller that supplies ``tools`` owns that prompt itself.
     """
     started = time.perf_counter()
     if max_model_retries < 0:
@@ -1011,6 +1101,8 @@ def run_test_case(
     story_preconditions = tuple(story.preconditions) if story is not None else ()
     known_routes = story.hints.known_routes if story is not None else None
     out_of_scope = tuple(story.hints.out_of_scope) if story is not None else ()
+    network_watch = tuple(story.network_watch) if story is not None else ()
+    human_actions = tuple(story.human_actions) if story is not None else ()
     start_url: str | None = None
     if story is not None and story.start_path:
         try:
@@ -1026,11 +1118,22 @@ def run_test_case(
                 duration_ms=round((time.perf_counter() - started) * 1000),
             )
 
+    runtime_assertions = assertions or Assertions(
+        session,
+        redactor=runtime_redactor,
+        network=network or NetworkCapture(session),
+    )
+
     runtime = _Runtime(
         session=session,
         tools=tools
-        or BrowserTools(session, guardrails=guardrails, redactor=runtime_redactor),
-        assertions=assertions or Assertions(session, redactor=runtime_redactor),
+        or BrowserTools(
+            session,
+            guardrails=guardrails,
+            redactor=runtime_redactor,
+            human_prompt=human_prompt,
+        ),
+        assertions=runtime_assertions,
         observer=observer
         or PageObserver(session, max_chars=6000, redactor=runtime_redactor),
         guardrails=guardrails,
@@ -1046,9 +1149,12 @@ def run_test_case(
             known_routes=known_routes,
             out_of_scope=out_of_scope,
             allowed_hosts=allowed_hosts,
+            network_watch=network_watch,
+            human_actions=human_actions,
             redactor=runtime_redactor,
         ),
         on_step=on_step,
+        network_watch=network_watch,
         telemetry=telemetry,
         model_name=model_name,
         max_model_retries=max_model_retries,
@@ -1135,6 +1241,11 @@ def _dispatch(call: ToolCall, runtime: _Runtime) -> _ToolOutcome:
 def _dispatch_action(call: ToolCall, runtime: _Runtime) -> _ToolOutcome:
     arguments = dict(call.arguments)
     name = call.name
+    # Mark the request log before the action can run. `wait_for` is not in this
+    # set: resetting the window on a wait would let an assertion after a failed
+    # click pass even though the click already sent the request.
+    if name in _NETWORK_ACTION_TOOLS:
+        runtime.assertions.mark_network()
 
     if name == "navigate":
         result = runtime.tools.navigate(_require_str(arguments, "url"))
@@ -1165,6 +1276,13 @@ def _dispatch_action(call: ToolCall, runtime: _Runtime) -> _ToolOutcome:
             _require_str(arguments, "selector"),
             state=wait_state,  # type: ignore[arg-type]
             timeout_ms=_optional_int(arguments, "timeout_ms", minimum=0),
+        )
+    elif name == "wait_for_human":
+        verify_timeout = _optional_int(arguments, "verify_timeout_ms", minimum=0)
+        result = runtime.tools.wait_for_human(
+            _require_str(arguments, "instruction", strip=False),
+            verify_selector=_optional_str(arguments, "verify_selector"),
+            verify_timeout_ms=10_000 if verify_timeout is None else verify_timeout,
         )
     else:  # pragma: no cover - guarded by KNOWN_TOOL_NAMES
         raise ToolArgumentError(f"unsupported action tool {name!r}")
@@ -1211,6 +1329,42 @@ def _dispatch_assertion(call: ToolCall, runtime: _Runtime) -> _ToolOutcome:
             _require_bool(arguments, "expected", default=True),
             timeout_ms=timeout_ms,
         )
+    elif name == "assert_validation_message":
+        result = runtime.assertions.assert_validation_message(
+            _require_str(arguments, "expected", strip=False),
+            field=_optional_str(arguments, "field"),
+            mode=_match_mode(arguments),
+            timeout_ms=timeout_ms,
+        )
+    elif name == "assert_no_request":
+        method = _require_str(arguments, "method").strip().upper()
+        pattern = _require_str(arguments, "url_pattern", strip=False)
+        mode = _match_mode(arguments)
+        if not runtime.network_watch:
+            raise ToolArgumentError(
+                "this spec declares no network_watch entries; assert_no_request cannot "
+                "be used in this case"
+            )
+        watch = next(
+            (
+                entry
+                for entry in runtime.network_watch
+                if (entry.method, entry.url_pattern, entry.mode) == (method, pattern, mode)
+            ),
+            None,
+        )
+        if watch is None:
+            declared = "; ".join(
+                f"method={entry.method} url_pattern={entry.url_pattern} mode={entry.mode}"
+                for entry in runtime.network_watch
+            )
+            raise ToolArgumentError(
+                f"method/url_pattern/mode {method}/{pattern}/{mode} is not declared in "
+                f"the spec; declared: {declared}"
+            )
+        result = runtime.assertions.assert_no_request(
+            watch.method, watch.url_pattern, mode=watch.mode, timeout_ms=timeout_ms
+        )
     else:  # pragma: no cover - guarded by ASSERTION_TOOL_NAMES
         raise ToolArgumentError(f"unsupported assertion tool {name!r}")
 
@@ -1218,6 +1372,7 @@ def _dispatch_assertion(call: ToolCall, runtime: _Runtime) -> _ToolOutcome:
 
 
 def _from_tool_result(name: str, result: ToolResult) -> _ToolOutcome:
+    human_declined = result.data.get("human_action") == "no"
     if not result.ok:
         summary = result.error or "action failed"
         return _ToolOutcome(
@@ -1227,12 +1382,14 @@ def _from_tool_result(name: str, result: ToolResult) -> _ToolOutcome:
             error=result.error or summary,
             duration_ms=result.duration_ms,
             denied=result.denied,
+            human_declined=human_declined,
         )
     return _ToolOutcome(
         ok=True,
         summary=_action_summary(name, result),
         url=result.url,
         duration_ms=result.duration_ms,
+        human_declined=human_declined,
     )
 
 
@@ -1253,6 +1410,10 @@ def _action_summary(name: str, result: ToolResult) -> str:
         return f"key pressed; now at {result.url}"
     if name == "wait_for":
         return f"element reached the requested state at {result.url}"
+    if name == "wait_for_human":
+        if result.data.get("verified"):
+            return "human confirmed the action and the expected element is visible"
+        return "human confirmed the action; re-observe and assert the result"
     return "ok"
 
 

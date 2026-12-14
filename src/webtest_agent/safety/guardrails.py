@@ -232,7 +232,9 @@ _NON_ACTION_ARGUMENTS: Final = frozenset({"timeout_ms", "state"})
 # Read-only tools can mention destructive words without performing an action,
 # e.g. assert_visible("#delete-button"). They are never blocked by the action
 # patterns; they still count as steps and are subject to the time limit.
-_READ_ONLY_TOOLS: Final = frozenset({"screenshot", "wait_for", "read_state"})
+_READ_ONLY_TOOLS: Final = frozenset(
+    {"screenshot", "wait_for", "read_state", "wait_for_human"}
+)
 
 
 def _action_text(tool: str, arguments: Mapping[str, Any]) -> str:

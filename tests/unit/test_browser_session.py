@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from webtest_agent.browser.session import (
+    BrowserManager,
     BrowserSession,
     BrowserSessionConfig,
     BrowserSessionError,
@@ -18,6 +19,7 @@ def test_config_has_safe_defaults() -> None:
     assert config.step_timeout_s == 15.0
     assert config.base_url is None
     assert config.trace_path is None
+    assert config.locale == "en-US"
 
 
 @pytest.mark.parametrize(
@@ -27,11 +29,27 @@ def test_config_has_safe_defaults() -> None:
         {"viewport_width": 0},
         {"viewport_height": -1},
         {"slow_mo_ms": -5},
+        {"locale": ""},
     ],
 )
 def test_config_rejects_invalid_values(overrides: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         BrowserSessionConfig(**overrides)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("locale", ["", "  "])
+def test_config_rejects_a_blank_locale(locale: str) -> None:
+    with pytest.raises(ValueError, match="locale"):
+        BrowserSessionConfig(locale=locale)
+
+
+def test_config_strips_a_locale() -> None:
+    assert BrowserSessionConfig(locale=" en-GB ").locale == "en-GB"
+
+
+def test_manager_rejects_a_blank_locale() -> None:
+    with pytest.raises(ValueError, match="locale"):
+        BrowserManager(locale="")
 
 
 @pytest.mark.parametrize(

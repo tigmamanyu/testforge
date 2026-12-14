@@ -110,6 +110,25 @@
       }
     },
     {
+      "name": "wait_for_human",
+      "description": "Ask a human to perform one browser action no tool can do, such as a native file chooser, MFA or a CAPTCHA. Use it only for an action declared as human-only in the brief. The human's reply is not evidence: re-observe the page and prove the result with an assert_* call.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "instruction": { "type": "string" },
+          "verify_selector": { "type": "string" },
+          "verify_timeout_ms": { "type": "integer", "minimum": 0 }
+        },
+        "required": ["instruction"]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
       "name": "assert_url",
       "description": "Assert the current URL contains, equals or matches a pattern.",
       "inputSchema": {
@@ -226,6 +245,54 @@
           "outcome": { "type": "integer", "minimum": 1 }
         },
         "required": ["selector", "outcome"]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "assert_validation_message",
+      "description": "Assert the browser's native validation message on the focused form field. field=<selector> optionally pins which field must be focused.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "expected": { "type": "string" },
+          "field": { "type": "string" },
+          "mode": {
+            "type": "string",
+            "enum": ["contains", "equals", "regex"]
+          },
+          "timeout_ms": { "type": "integer", "minimum": 0 },
+          "outcome": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["expected", "outcome"]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "assert_no_request",
+      "description": "Assert that no request with the given method and URL pattern was observed since your last page action. Call it immediately after the action that should not send a request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "method": { "type": "string" },
+          "url_pattern": { "type": "string" },
+          "mode": {
+            "type": "string",
+            "enum": ["contains", "equals", "regex"]
+          },
+          "timeout_ms": { "type": "integer", "minimum": 0 },
+          "outcome": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["method", "url_pattern", "outcome"]
       },
       "annotations": {
         "readOnlyHint": true,

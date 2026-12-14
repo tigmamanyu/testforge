@@ -5,11 +5,25 @@ from __future__ import annotations
 import pytest
 
 from webtest_agent.browser.assertions import Assertions
+from webtest_agent.browser.network import NetworkCapture
 from webtest_agent.browser.session import BrowserSession
 from webtest_agent.browser.tools import BrowserTools
 from webtest_agent.safety.redact import SecretRedactor
 
 pytestmark = pytest.mark.integration
+
+
+def validation_assertions(browser_session: BrowserSession) -> Assertions:
+    """Assertions bound to the fixture session for the validation pages."""
+    return Assertions(browser_session)
+
+
+def no_request_assertions(
+    browser_session: BrowserSession,
+) -> tuple[Assertions, NetworkCapture]:
+    """Assertions plus a capture bound to the fixture session."""
+    capture = NetworkCapture(browser_session)
+    return Assertions(browser_session, network=capture), capture
 
 
 def test_assert_url_contains_equals_and_regex(browser_session: BrowserSession) -> None:
@@ -239,3 +253,283 @@ def test_assertions_stop_polling_after_the_timeout(browser_session: BrowserSessi
 
     assert result.passed is False
     assert result.error is None
+
+
+def test_assert_validation_message_passes_for_required_text(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions = validation_assertions(browser_session)
+    tools.navigate("/validation.html")
+
+    tools.click("#create")
+    result = assertions.assert_validation_message(
+        "Please fill out this field.", field="#product-name"
+    )
+
+    assert result.passed is True
+    assert result.error is None
+    assert "product_name" in result.evidence
+    assert "Please fill out this field." in result.evidence
+    assert "validity.valid=false" in result.evidence
+
+
+def test_assert_validation_message_rejects_a_wrong_message(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions = validation_assertions(browser_session)
+    tools.navigate("/validation.html")
+    tools.click("#create")
+
+    result = assertions.assert_validation_message(
+        "This field is required.", field="#product-name"
+    )
+
+    assert result.passed is False
+    assert result.error is None
+
+
+def test_assert_validation_message_rejects_a_wrong_field(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions = validation_assertions(browser_session)
+    tools.navigate("/validation.html")
+    tools.click("#create")
+
+    result = assertions.assert_validation_message(
+        "Please fill out this field.", field="#sku"
+    )
+
+    assert result.passed is False
+    assert result.error is None
+    assert "does not match" in result.evidence
+
+
+def test_assert_validation_message_fails_without_focus(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions = validation_assertions(browser_session)
+    tools.navigate("/validation.html")
+
+    result = assertions.assert_validation_message("Please fill out this field.")
+
+    assert result.passed is False
+    assert result.error is None
+    assert "no form field is focused" in result.evidence
+
+
+def test_assert_validation_message_passes_before_submit(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions = validation_assertions(browser_session)
+    tools.navigate("/validation.html")
+
+    tools.click("#product-name")
+    result = assertions.assert_validation_message(
+        "Please fill out this field.", field="#product-name"
+    )
+
+    # Chromium exposes the message before a submit is attempted, so this pass
+    # alone cannot prove that submission was blocked.
+    assert result.passed is True
+    assert result.error is None
+
+
+def test_assert_validation_message_tracks_focus_after_submit(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions = validation_assertions(browser_session)
+    tools.navigate("/validation.html")
+    tools.fill("#product-name", "Widget")
+
+    tools.click("#create")
+    stale = assertions.assert_validation_message(
+        "Please fill out this field.", field="#product-name"
+    )
+    current = assertions.assert_validation_message(
+        "Please fill out this field.", field="#sku"
+    )
+
+    assert stale.passed is False
+    assert stale.error is None
+    assert current.passed is True
+    assert current.error is None
+
+
+def test_assert_validation_message_reports_bad_selectors(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions = validation_assertions(browser_session)
+    tools.navigate("/validation.html")
+    tools.click("#create")
+
+    result = assertions.assert_validation_message(
+        "Please fill out this field.", field="/^[/"
+    )
+
+    assert result.passed is False
+    assert result.error is not None
+
+
+def test_assert_no_request_fails_when_the_post_was_sent(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions, _ = no_request_assertions(browser_session)
+    tools.navigate("/post-form.html")
+    assertions.mark_network()
+
+    tools.click("#send")
+    result = assertions.assert_no_request("POST", "/vendor/products")
+
+    assert result.passed is False
+    assert result.error is None
+    assert "POST" in result.evidence
+    assert "/vendor/products" in result.evidence
+    assert "was sent" in result.evidence
+
+
+def test_assert_no_request_filters_by_method(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions, _ = no_request_assertions(browser_session)
+    tools.navigate("/post-form.html")
+    assertions.mark_network()
+    tools.click("#send")
+
+    result = assertions.assert_no_request("GET", "/vendor/products")
+
+    assert result.passed is True
+    assert result.error is None
+    assert "observed" in result.evidence
+    assert "request(s)" in result.evidence
+
+
+def test_assert_no_request_normalises_a_lower_case_method(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions, _ = no_request_assertions(browser_session)
+    tools.navigate("/post-form.html")
+    assertions.mark_network()
+    tools.click("#send")
+
+    result = assertions.assert_no_request("post", "/vendor/products")
+
+    assert result.passed is False
+    assert result.error is None
+    assert "POST" in result.evidence
+
+
+def test_assert_no_request_passes_when_native_validation_blocks_the_submit(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions, _ = no_request_assertions(browser_session)
+    tools.navigate("/validation.html")
+    assertions.mark_network()
+
+    tools.click("#create")
+    result = assertions.assert_no_request("POST", "/vendor/products")
+
+    assert result.passed is True
+    assert result.error is None
+    assert "observed 0 request(s)" in result.evidence
+
+
+def test_assert_no_request_requires_a_marked_action(
+    browser_session: BrowserSession,
+) -> None:
+    _, capture = no_request_assertions(browser_session)
+    assertions = Assertions(browser_session, network=capture)
+
+    result = assertions.assert_no_request("POST", "/vendor/products")
+
+    assert result.passed is False
+    assert result.error is not None
+    assert "no action has been marked" in result.error
+
+
+def test_assert_no_request_requires_a_capture(browser_session: BrowserSession) -> None:
+    assertions = Assertions(browser_session)
+
+    result = assertions.assert_no_request("POST", "/vendor/products")
+
+    assert result.passed is False
+    assert result.error is not None
+    assert "network capture is not configured" in result.error
+    assert "observed" not in result.evidence
+
+
+def test_assert_no_request_supports_regex_matching(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions, _ = no_request_assertions(browser_session)
+    tools.navigate("/post-form.html")
+    assertions.mark_network()
+    tools.click("#send")
+
+    matched = assertions.assert_no_request(
+        "POST", r"/vendor/products$", mode="regex"
+    )
+
+    assert matched.passed is False
+    assert matched.error is None
+    assert "/vendor/products" in matched.evidence
+
+
+def test_assert_no_request_rejects_an_invalid_regex(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions, _ = no_request_assertions(browser_session)
+    tools.navigate("/post-form.html")
+    assertions.mark_network()
+
+    result = assertions.assert_no_request("POST", "[", mode="regex")
+
+    assert result.passed is False
+    assert result.error is not None
+    assert "invalid regular expression" in result.error
+
+
+def test_assert_no_request_evidence_never_mentions_bodies_or_headers(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions, _ = no_request_assertions(browser_session)
+    tools.navigate("/post-form.html")
+    assertions.mark_network()
+    tools.click("#send")
+
+    result = assertions.assert_no_request("POST", "/vendor/products")
+
+    assert result.passed is False
+    assert "post_data" not in result.evidence
+    assert "headers" not in result.evidence
+
+
+def test_assert_no_request_clamps_a_zero_timeout_for_a_late_request(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions, _ = no_request_assertions(browser_session)
+    tools.navigate("/post-form.html")
+    assertions.mark_network()
+    browser_session.page.evaluate(
+        "setTimeout(() => { fetch('/vendor/products', { method: 'POST' }); }, 100)"
+    )
+
+    result = assertions.assert_no_request("POST", "/vendor/products", timeout_ms=0)
+
+    assert result.passed is False
+    assert result.error is None
+    assert "was sent" in result.evidence

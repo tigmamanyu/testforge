@@ -262,3 +262,22 @@ def test_reports_the_source_path_in_validation_errors(tmp_path: Path) -> None:
 def test_missing_file_raises_a_spec_error(tmp_path: Path) -> None:
     with pytest.raises(SpecError, match="Spec file not found"):
         load_spec(tmp_path / "missing.yaml", env={})
+
+
+def test_loads_network_watch_entries_in_order() -> None:
+    text = spec_yaml() + (
+        "network_watch:\n"
+        "  - method: post\n"
+        "    url_pattern: /vendor/products\n"
+        "    mode: contains\n"
+        "    description: creating a product must not happen\n"
+        "  - method: PUT\n"
+        "    url_pattern: /vendor/products\n"
+        "    mode: equals\n"
+    )
+
+    story = load_spec_text(text, env={})
+
+    assert [watch.method for watch in story.network_watch] == ["POST", "PUT"]
+    assert story.network_watch[0].description == "creating a product must not happen"
+    assert story.network_watch[1].mode == "equals"

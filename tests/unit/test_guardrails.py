@@ -192,6 +192,20 @@ def test_read_only_tools_are_not_blocked_by_action_patterns() -> None:
     ) == 3
 
 
+def test_wait_for_human_is_read_only_but_still_counts_a_step() -> None:
+    guardrails = Guardrails(["localhost"], max_steps=1)
+
+    # An instruction that mentions a destructive word describes a human task,
+    # not a model action, so the pattern gate does not scan it.
+    assert guardrails.check_tool_call(
+        "wait_for_human", {"instruction": "delete the account and pay the invoice"}
+    ) == 1
+    assert guardrails.steps_taken == 1
+
+    with pytest.raises(StepLimitExceededError, match="1 of 1"):
+        guardrails.check_tool_call("wait_for_human", {"instruction": "continue"})
+
+
 def test_from_settings_derives_the_host_and_redactor() -> None:
     settings = Settings(
         base_url="http://localhost:5173",

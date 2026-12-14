@@ -16,10 +16,11 @@ from urllib.parse import urlsplit
 import pytest
 from langchain_core.messages import AIMessage
 
-from webtest_agent.agent.graph import run_test_case
+from webtest_agent.agent.graph import run_test_case, tool_schemas
 from webtest_agent.agent.prompts import PromptConfig
 from webtest_agent.agent.state import AgentResult
 from webtest_agent.browser.session import BrowserSession
+from webtest_agent.browser.tools import BrowserTools, ToolResult
 from webtest_agent.models import StepResult, Story
 from webtest_agent.models import TestCase as CaseModel
 from webtest_agent.models import TestStatus as Status
@@ -30,6 +31,7 @@ from webtest_agent.safety.approval import (
     RunAbortedError,
 )
 from webtest_agent.safety.guardrails import Guardrails
+from webtest_agent.safety.human import HumanActionDecision, HumanActionRequest
 from webtest_agent.safety.redact import (
     PLACEHOLDER_PASSWORD,
     PLACEHOLDER_USERNAME,
@@ -62,6 +64,23 @@ REDACTOR = SecretRedactor(
         PLACEHOLDER_PASSWORD: "hunter2",
     }
 )
+
+
+class FakeHumanPrompt:
+    """A prompt that answers immediately and records what was asked."""
+
+    def __init__(self, *, done: bool = True, note: str = "") -> None:
+        self.done = done
+        self.note = note
+        self.requests: list[HumanActionRequest] = []
+
+    @property
+    def interactive(self) -> bool:
+        return True
+
+    def ask(self, request: HumanActionRequest) -> HumanActionDecision:
+        self.requests.append(request)
+        return HumanActionDecision(done=self.done, note=self.note)
 
 
 class ScriptedModel:
@@ -215,6 +234,226 @@ def test_graph_dispatches_assert_checked(
     assert all(step.ok for step in result.steps)
     assert [item.assertion for item in result.evidence] == ["assert_checked"]
     assert result.evidence[0].passed is True
+
+
+def test_graph_dispatches_assert_validation_message(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    case = single_outcome_case(
+        "validation-1",
+        "Submitting the empty form shows the required-field validation message.",
+    )
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("navigate", url="/validation.html"),
+        model.call("click", selector="#create"),
+        model.call(
+            "assert_validation_message",
+            expected="Please fill out this field.",
+            field="#product-name",
+            outcome=1,
+        ),
+        model.call(
+            "finish",
+            verdict="pass",
+            reason="The required product name field reports its validation message.",
+        ),
+    ]
+
+    result = run_test_case(
+        case,
+        session=browser_session,
+        model=model,
+        guardrails=guardrails_for(fixture_base_url),
+    )
+
+    assert result.status is Status.PASS
+    assert len(result.evidence) == 1
+    assert result.evidence[0].assertion == "assert_validation_message"
+    assert result.evidence[0].passed is True
+    assert any(
+        tool["name"] == "assert_validation_message" for tool in model.bound_tools
+    )
+
+
+def test_graph_dispatches_assert_no_request_and_reports_the_post(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    case = single_outcome_case(
+        "network-1", "Sending the form must not POST to /vendor/products."
+    )
+    story = Story.model_validate(
+        {
+            "id": "post-form",
+            "title": "Post form",
+            "base_url": fixture_base_url,
+            "user_story": "As a tester I want forbidden submits blocked.",
+            "acceptance_criteria": [
+                {"id": "ac-1", "criterion": "Sending the form must not POST to /vendor/products."}
+            ],
+            "network_watch": [
+                {
+                    "method": "POST",
+                    "url_pattern": "/vendor/products",
+                    "description": "creating a product must not happen",
+                }
+            ],
+        }
+    )
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("navigate", url="/post-form.html"),
+        model.call("click", selector="#send"),
+        model.call(
+            "assert_no_request",
+            method="POST",
+            url_pattern="/vendor/products",
+            outcome=1,
+        ),
+        model.call(
+            "finish",
+            verdict="fail",
+            reason="The form sent the POST the outcome forbids.",
+        ),
+    ]
+
+    result = run_test_case(
+        case,
+        session=browser_session,
+        story=story,
+        model=model,
+        # "send" is a gated action category; approving it lets the real POST run
+        # so the positive control proves the assertion fails on real traffic.
+        guardrails=Guardrails(
+            [urlsplit(fixture_base_url).netloc], approvals=["send"], redactor=REDACTOR
+        ),
+    )
+
+    assert result.status is Status.FAIL
+    assert len(result.evidence) == 1
+    evidence = result.evidence[0]
+    assert evidence.assertion == "assert_no_request"
+    assert evidence.passed is False
+    assertion_step = next(
+        step for step in result.steps if step.tool == "assert_no_request"
+    )
+    assert assertion_step.error is None
+    assert any(tool["name"] == "assert_no_request" for tool in model.bound_tools)
+
+
+def test_wait_for_does_not_reset_the_no_request_window(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    case = single_outcome_case(
+        "network-2", "Sending the form must not POST to /vendor/products."
+    )
+    story = Story.model_validate(
+        {
+            "id": "post-form",
+            "title": "Post form",
+            "base_url": fixture_base_url,
+            "user_story": "As a tester I want forbidden submits blocked.",
+            "acceptance_criteria": [
+                {"id": "ac-1", "criterion": "Sending the form must not POST to /vendor/products."}
+            ],
+            "network_watch": [
+                {"method": "POST", "url_pattern": "/vendor/products"}
+            ],
+        }
+    )
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("navigate", url="/post-form.html"),
+        model.call("click", selector="#send"),
+        model.call("wait_for", selector="#send", state="visible"),
+        model.call(
+            "assert_no_request",
+            method="POST",
+            url_pattern="/vendor/products",
+            outcome=1,
+        ),
+        model.call(
+            "finish",
+            verdict="fail",
+            reason="The click sent the forbidden POST before the wait.",
+        ),
+    ]
+
+    result = run_test_case(
+        case,
+        session=browser_session,
+        story=story,
+        model=model,
+        guardrails=Guardrails(
+            [urlsplit(fixture_base_url).netloc], approvals=["send"], redactor=REDACTOR
+        ),
+    )
+
+    assert result.status is Status.FAIL
+    assert len(result.evidence) == 1
+    assert result.evidence[0].assertion == "assert_no_request"
+    assert result.evidence[0].passed is False
+    assertion_step = next(
+        step for step in result.steps if step.tool == "assert_no_request"
+    )
+    assert assertion_step.error is None
+
+
+def test_graph_passes_assert_no_request_when_native_validation_blocks_the_submit(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    case = single_outcome_case(
+        "network-3",
+        "Submitting the empty form must not POST to /vendor/products.",
+    )
+    story = Story.model_validate(
+        {
+            "id": "validation-form",
+            "title": "Validation form",
+            "base_url": fixture_base_url,
+            "user_story": "As a tester I want invalid submits blocked.",
+            "acceptance_criteria": [
+                {"id": "ac-1", "criterion": "Submitting the empty form must not POST to /vendor/products."}
+            ],
+            "network_watch": [
+                {"method": "POST", "url_pattern": "/vendor/products"}
+            ],
+        }
+    )
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("navigate", url="/validation.html"),
+        model.call("click", selector="#create"),
+        model.call("wait_for", selector="#create", state="visible"),
+        model.call(
+            "assert_no_request",
+            method="POST",
+            url_pattern="/vendor/products",
+            outcome=1,
+        ),
+        model.call(
+            "finish",
+            verdict="pass",
+            reason="Native validation blocked the submit, so no POST was sent.",
+        ),
+    ]
+
+    result = run_test_case(
+        case,
+        session=browser_session,
+        story=story,
+        model=model,
+        guardrails=guardrails_for(fixture_base_url),
+    )
+
+    assert result.status is Status.PASS
+    assert len(result.evidence) == 1
+    assert result.evidence[0].assertion == "assert_no_request"
+    assert result.evidence[0].passed is True
+    assertion_step = next(
+        step for step in result.steps if step.tool == "assert_no_request"
+    )
+    assert assertion_step.error is None
 
 
 def test_premature_pass_is_rejected_until_every_outcome_has_evidence(
@@ -545,3 +784,199 @@ def test_step_limit_stops_a_model_that_never_finishes(
     assert isinstance(result, AgentResult)
     assert result.status is Status.ERROR
     assert "step limit reached" in result.reason
+
+
+def test_assert_no_request_rejects_undeclared_pattern_and_reports_declared(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    case = single_outcome_case(
+        "network-guard",
+        "Creating a product must not send a POST to /vendor/products.",
+    )
+    story = Story.model_validate(
+        {
+            "id": "vendor-product",
+            "title": "Vendor product create guard",
+            "base_url": fixture_base_url,
+            "user_story": "As a vendor I want invalid creates blocked.",
+            "acceptance_criteria": [
+                {
+                    "id": "ac-1",
+                    "criterion": "Creating a product must not send a POST to /vendor/products.",
+                }
+            ],
+            "network_watch": [
+                {
+                    "method": "POST",
+                    "url_pattern": "/vendor/products",
+                    "description": "creating a product must not happen",
+                }
+            ],
+        }
+    )
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("navigate", url="/post-form.html"),
+        model.call("click", selector="#send"),
+        model.call(
+            "assert_no_request",
+            method="POST",
+            url_pattern="/api/products",
+            outcome=1,
+        ),
+        model.call(
+            "assert_no_request",
+            method="POST",
+            url_pattern="/vendor/products",
+            outcome=1,
+        ),
+        model.call(
+            "finish",
+            verdict="fail",
+            reason="The forbidden request was sent.",
+        ),
+    ]
+
+    result = run_test_case(
+        case,
+        session=browser_session,
+        story=story,
+        model=model,
+        guardrails=Guardrails(
+            [urlsplit(fixture_base_url).netloc], approvals=["send"], redactor=REDACTOR
+        ),
+    )
+
+    rejected = next(
+        step
+        for step in result.steps
+        if step.tool == "assert_no_request" and not step.ok
+    )
+    assert "not declared" in (rejected.error or "")
+    assert "method=POST url_pattern=/vendor/products mode=contains" in (rejected.error or "")
+    recorded = [
+        step
+        for step in result.steps
+        if step.tool == "assert_no_request" and step.error is None
+    ]
+    assert len(recorded) == 1
+    assert result.evidence[-1].assertion == "assert_no_request"
+    assert result.evidence[-1].passed is False
+
+
+def test_assert_no_request_uses_declared_watch_and_prompt_lists_it(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    case = single_outcome_case(
+        "network-pass",
+        "Submitting the invalid form must not POST to /vendor/products.",
+    )
+    story = Story.model_validate(
+        {
+            "id": "vendor-product",
+            "title": "Vendor product create guard",
+            "base_url": fixture_base_url,
+            "user_story": "As a vendor I want invalid creates blocked.",
+            "acceptance_criteria": [
+                {
+                    "id": "ac-1",
+                    "criterion": "Submitting the invalid form must not POST to /vendor/products.",
+                }
+            ],
+            "network_watch": [
+                {
+                    "method": "POST",
+                    "url_pattern": "/vendor/products",
+                    "description": "creating a product must not happen",
+                }
+            ],
+        }
+    )
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("navigate", url="/validation.html"),
+        model.call("click", selector="#create"),
+        model.call(
+            "assert_no_request",
+            method="POST",
+            url_pattern="/vendor/products",
+            outcome=1,
+        ),
+        model.call(
+            "finish",
+            verdict="pass",
+            reason="Native validation blocked the submit.",
+        ),
+    ]
+
+    result = run_test_case(
+        case,
+        session=browser_session,
+        story=story,
+        model=model,
+        guardrails=guardrails_for(fixture_base_url),
+    )
+
+    assert result.status is Status.PASS
+    assert len(result.evidence) == 1
+    assert result.evidence[0].passed is True
+    brief = str(model.messages[0][-1].content)
+    assert "FORBIDDEN REQUESTS" in brief
+    assert "method=POST url_pattern=/vendor/products mode=contains" in brief
+
+
+def test_tool_schemas_register_wait_for_human() -> None:
+    names = {schema["name"] for schema in tool_schemas()}
+
+    assert "wait_for_human" in names
+    schema = next(item for item in tool_schemas() if item["name"] == "wait_for_human")
+    assert schema["parameters"]["required"] == ["instruction"]
+    assert set(schema["parameters"]["properties"]) == {
+        "instruction",
+        "verify_selector",
+        "verify_timeout_ms",
+    }
+
+
+def test_a_human_no_ends_the_case_as_an_error_without_another_step(
+    browser_session: BrowserSession,
+    fixture_base_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = single_outcome_case("human-1", "The page shows the typed name.")
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("navigate", url="/index.html"),
+        model.call("wait_for_human", instruction="Type your name in the page"),
+    ]
+    prompt = FakeHumanPrompt(done=False)
+    tools = BrowserTools(browser_session, human_prompt=prompt)
+
+    def declined(instruction: str, **kwargs: Any) -> ToolResult:
+        return ToolResult(
+            ok=False,
+            error=(
+                "human reported the action was not done: "
+                "the human did not confirm the action"
+            ),
+            data={"human_action": "no"},
+        )
+
+    monkeypatch.setattr(tools, "wait_for_human", declined)
+
+    result = run_test_case(
+        case,
+        session=browser_session,
+        model=model,
+        guardrails=guardrails_for(fixture_base_url),
+        tools=tools,
+    )
+
+    assert result.status is Status.ERROR
+    assert "human reported" in result.reason
+    assert [step.tool for step in result.steps] == ["navigate", "wait_for_human"]
+    assert result.steps[-1].ok is False
+    # A declined human action ends the case: the scripted model is never asked
+    # for another step after the two decisions it already supplied.
+    assert len(model.messages) == 2
+    assert any(tool["name"] == "wait_for_human" for tool in model.bound_tools)

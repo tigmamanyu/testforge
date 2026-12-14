@@ -28,6 +28,7 @@ from webtest_agent.browser.session import BrowserSession, short_error
 if TYPE_CHECKING:
     from playwright.sync_api import Locator
 
+    from webtest_agent.browser.network import NetworkCapture, RequestRecord
     from webtest_agent.safety.redact import SecretRedactor
 
 MatchMode = Literal["contains", "equals", "regex"]
@@ -35,6 +36,46 @@ MatchMode = Literal["contains", "equals", "regex"]
 _EVIDENCE_CHARS = 300
 _POLL_INTERVAL_S = 0.1
 _MATCH_MODES = frozenset({"contains", "equals", "regex"})
+
+# A request may start after the action returns, so the no-request window is
+# never shorter than the minimum even when the model asks for no wait at all.
+_NO_REQUEST_WINDOW_MS = 500
+_NO_REQUEST_MIN_WINDOW_MS = 250
+_NO_REQUEST_POLL_MS = 50
+
+# One round trip reads everything needed to judge the focused element. Keys are
+# limited to what the verdict and evidence use; the script never reads input
+# values, so a typed password cannot reach a log.
+_FOCUS_SCRIPT = """
+() => {
+  const el = document.activeElement;
+  const tag = el ? el.tagName.toLowerCase() : "";
+  const type = el && typeof el.type === "string" ? el.type.toLowerCase() : "";
+  const nonFieldInput = tag === "input" &&
+    ["hidden", "button", "submit", "reset", "image"].includes(type);
+  const isFormField =
+    (tag === "input" || tag === "select" || tag === "textarea") && !nonFieldInput;
+  const labels = el && el.labels
+    ? Array.from(el.labels)
+        .map((label) => (label.textContent || "").trim())
+        .filter(Boolean)
+    : [];
+  return {
+    focused: Boolean(el) && tag !== "body",
+    isFormField: isFormField,
+    tag: tag,
+    type: type,
+    name: el && typeof el.name === "string" ? el.name : "",
+    id: el && typeof el.id === "string" ? el.id : "",
+    label: labels.join(" "),
+    message:
+      el && typeof el.validationMessage === "string" ? el.validationMessage : "",
+    valid: el && el.validity ? el.validity.valid : true,
+    willValidate:
+      el && typeof el.willValidate === "boolean" ? el.willValidate : false,
+  };
+}
+"""
 
 
 @dataclass(slots=True)
@@ -67,12 +108,15 @@ class Assertions:
         *,
         default_timeout_ms: int = 0,
         redactor: SecretRedactor | None = None,
+        network: NetworkCapture | None = None,
     ) -> None:
         if default_timeout_ms < 0:
             raise ValueError("default_timeout_ms must not be negative")
         self.session = session
         self.default_timeout_ms = default_timeout_ms
         self.redactor = redactor
+        self.network = network
+        self._network_mark: int | None = None
 
     def assert_url(
         self,
@@ -265,6 +309,201 @@ class Assertions:
         passed, evidence, error = self._poll(check, timeout_ms)
         return self._result("assert_checked", passed, evidence, started=started, error=error)
 
+    def assert_validation_message(
+        self,
+        expected: str,
+        *,
+        field: str | None = None,
+        mode: MatchMode = "equals",
+        timeout_ms: int | None = None,
+    ) -> AssertionResult:
+        """Check the browser's native validation message on the focused field.
+
+        Chromium sets ``validationMessage`` on an invalid field even before a
+        submit is attempted, so a passing call does **not** by itself prove that
+        submission was blocked. Pair it with ``assert_url``, ``assert_text`` or
+        ``assert_no_request`` (registered in TASK-03/TASK-05) to prove that the
+        form did not go through.
+
+        The focused element must be a form field (``input``/``select``/
+        ``textarea``, excluding hidden/button/submit/reset/image inputs) and
+        carry a non-empty message. When ``field`` is supplied, the focused
+        element must also be one of its matches; a selector that matches
+        nothing is a failed assertion, not a tool error.
+        """
+        started = time.perf_counter()
+        expected = self._substitute(expected)
+        invalid = _validate_mode(mode, expected)
+        if invalid is not None:
+            return self._result(
+                "assert_validation_message",
+                False,
+                invalid,
+                started=started,
+                error=invalid,
+            )
+
+        def check() -> tuple[bool, str, str | None]:
+            try:
+                focus = self.session.page.evaluate(_FOCUS_SCRIPT)
+                if not focus["focused"]:
+                    return False, self._clip("no form field is focused"), None
+                if not focus["isFormField"]:
+                    return (
+                        False,
+                        self._clip(
+                            f"focused element {focus['tag']} is not a form field"
+                        ),
+                        None,
+                    )
+                if field is not None:
+                    focused = to_locator(self.session.page, field).evaluate_all(
+                        "(els) => els.some((el) => el === document.activeElement)"
+                    )
+                    if not focused:
+                        return (
+                            False,
+                            self._clip(f"focused field does not match {field!r}"),
+                            None,
+                        )
+                description = _focus_description(focus)
+                message = focus["message"]
+                if not message:
+                    return (
+                        False,
+                        self._clip(f"{description} reports no validation message"),
+                        None,
+                    )
+                passed = _matches(message, expected, mode)
+                verdict = "matches" if passed else "does not match"
+                valid = str(bool(focus["valid"])).lower()
+                return (
+                    passed,
+                    self._clip(
+                        f"{description}: validationMessage {message!r} {verdict} "
+                        f"{mode} {expected!r} (validity.valid={valid})"
+                    ),
+                    None,
+                )
+            except PlaywrightError as error:
+                return (
+                    False,
+                    self._clip("could not read the focused field's validation message"),
+                    short_error(error),
+                )
+
+        passed, evidence, error = self._poll(check, timeout_ms)
+        return self._result(
+            "assert_validation_message", passed, evidence, started=started, error=error
+        )
+
+    def mark_network(self) -> None:
+        """Record the request-log position just before an action runs.
+
+        The graph calls this immediately before an action that can send a
+        request, so :meth:`assert_no_request` only looks at requests started by
+        that action and later. Without a configured capture this does nothing.
+        """
+        if self.network is not None:
+            self._network_mark = self.network.mark()
+
+    def assert_no_request(
+        self,
+        method: str,
+        url_pattern: str,
+        *,
+        mode: MatchMode = "contains",
+        timeout_ms: int | None = None,
+    ) -> AssertionResult:
+        """Check that no matching request was sent after the last marked action.
+
+        The window starts at the **last action mark**, not at case start. A
+        later action resets it; ``wait_for`` and ``assert_*`` calls do not.
+
+        The wait uses ``page.wait_for_timeout`` instead of the shared polling
+        helper: a sync Playwright page only dispatches network events while a
+        Playwright call is running. ``timeout_ms`` (default 500 ms) is clamped
+        to at least 250 ms, because a request can start just after an action
+        returns. The budget only bounds how long the check waits; a match at
+        any point in that window still fails the assertion.
+        """
+        started = time.perf_counter()
+        if self.network is None:
+            message = "network capture is not configured"
+            return self._result(
+                "assert_no_request", False, message, started=started, error=message
+            )
+        if self._network_mark is None:
+            message = (
+                "no action has been marked yet; "
+                "call an action before assert_no_request"
+            )
+            return self._result(
+                "assert_no_request", False, message, started=started, error=message
+            )
+        method = method.strip().upper()
+        if not method:
+            message = "method must not be empty"
+            return self._result(
+                "assert_no_request", False, message, started=started, error=message
+            )
+        invalid = _validate_mode(mode, url_pattern)
+        if invalid is not None:
+            return self._result(
+                "assert_no_request", False, invalid, started=started, error=invalid
+            )
+        if timeout_ms is None:
+            window_ms = _NO_REQUEST_WINDOW_MS
+        elif timeout_ms < 0:
+            raise ValueError("timeout_ms must not be negative")
+        else:
+            window_ms = timeout_ms
+        window_ms = max(window_ms, _NO_REQUEST_MIN_WINDOW_MS)
+        deadline = time.perf_counter() + window_ms / 1000
+
+        records: tuple[RequestRecord, ...] = ()
+        matching: list[RequestRecord] = []
+        try:
+            while True:
+                records = self.network.since(self._network_mark)
+                matching = [
+                    record
+                    for record in records
+                    if record.method == method
+                    and _matches(record.url, url_pattern, mode)
+                ]
+                if matching or time.perf_counter() >= deadline:
+                    break
+                self.session.page.wait_for_timeout(_NO_REQUEST_POLL_MS)
+        except PlaywrightError as error:
+            return self._result(
+                "assert_no_request",
+                False,
+                self._clip(f"could not check requests for {method} {url_pattern!r}"),
+                started=started,
+                error=short_error(error),
+            )
+
+        elapsed_ms = round((time.perf_counter() - started) * 1000)
+        if not matching:
+            evidence = (
+                f"no {method} request matching {mode} {url_pattern!r} in the "
+                f"{elapsed_ms}ms window since the last action; observed "
+                f"{len(records)} request(s)"
+            )
+        else:
+            first = matching[0]
+            evidence = (
+                f"{method} request matching {mode} {url_pattern!r} was sent in "
+                f"the {elapsed_ms}ms window since the last action: "
+                f"{first.method} {first.url}"
+            )
+            for extra in matching[1:3]:
+                evidence += f"; also {extra.method} {extra.url}"
+        return self._result(
+            "assert_no_request", not matching, evidence, started=started
+        )
+
     def _poll(
         self,
         check: Callable[[], tuple[bool, str, str | None]],
@@ -340,6 +579,16 @@ def _checked_states(locator: Locator, count: int) -> list[bool]:
         except PlaywrightError:
             continue
     return states
+
+
+def _focus_description(focus: dict[str, Any]) -> str:
+    """Describe the focused field for evidence, omitting an empty label."""
+    name = focus.get("name") or ""
+    label = focus.get("label") or ""
+    description = f"focused field name={name!r}"
+    if label:
+        description += f" label={label!r}"
+    return description
 
 
 def _validate_mode(mode: str, pattern: str) -> str | None:

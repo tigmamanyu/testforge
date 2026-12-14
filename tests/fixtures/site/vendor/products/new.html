@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Add product - WebTest Fixture</title>
+  </head>
+  <body>
+    <h1>Add product</h1>
+
+    <form id="product-form" method="post" action="/vendor/products">
+      <input type="hidden" name="vendor_id" value="vendor-42" />
+
+      <label for="product-name">Product name</label>
+      <input id="product-name" name="product_name" required />
+
+      <label for="sku">SKU</label>
+      <input id="sku" name="sku" required />
+
+      <label for="price">Price</label>
+      <input id="price" name="price" type="number" required />
+
+      <button id="create" type="submit">Create Product</button>
+    </form>
+  </body>
+</html>
