@@ -315,6 +315,35 @@ def test_case_prompt_omits_forbidden_requests_when_empty() -> None:
     assert "FORBIDDEN REQUESTS" not in prompt
 
 
+def test_case_prompt_renders_expected_requests_with_status() -> None:
+    prompt = build_case_prompt(
+        make_case(),
+        network_watch=[
+            models.NetworkWatch(
+                method="POST",
+                url_pattern="/vendor/products",
+                expect="present",
+                status=201,
+                description="the product is created",
+            )
+        ],
+    )
+
+    assert "EXPECTED REQUESTS (use these exact values with assert_request):" in prompt
+    assert (
+        "- method=POST url_pattern=/vendor/products mode=contains status=201"
+        in prompt
+    )
+    assert "the product is created" in prompt
+    assert "FORBIDDEN REQUESTS" not in prompt
+
+
+def test_case_prompt_omits_expected_requests_when_empty() -> None:
+    prompt = build_case_prompt(make_case())
+
+    assert "EXPECTED REQUESTS" not in prompt
+
+
 def test_case_prompt_renders_human_actions_and_omits_when_empty() -> None:
     prompt = build_case_prompt(
         make_case(),

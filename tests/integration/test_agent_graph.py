@@ -456,6 +456,192 @@ def test_graph_passes_assert_no_request_when_native_validation_blocks_the_submit
     assert assertion_step.error is None
 
 
+def test_graph_dispatches_assert_request_for_a_declared_request(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    case = single_outcome_case(
+        "network-4", "Sending the form must POST to /vendor/products with HTTP 501."
+    )
+    story = Story.model_validate(
+        {
+            "id": "post-form-present",
+            "title": "Post form",
+            "base_url": fixture_base_url,
+            "user_story": "As a tester I want the expected request observed.",
+            "acceptance_criteria": [
+                {
+                    "id": "ac-1",
+                    "criterion": "Sending the form must POST to /vendor/products with HTTP 501.",
+                }
+            ],
+            "network_watch": [
+                {
+                    "method": "POST",
+                    "url_pattern": "/vendor/products",
+                    "expect": "present",
+                    "status": 501,
+                    "description": "the fixture receives the form",
+                }
+            ],
+        }
+    )
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("navigate", url="/post-form.html"),
+        model.call("click", selector="#send"),
+        model.call(
+            "assert_request",
+            method="POST",
+            url_pattern="/vendor/products",
+            status=501,
+            outcome=1,
+        ),
+        model.call(
+            "finish",
+            verdict="pass",
+            reason="The expected POST was sent and returned HTTP 501.",
+        ),
+    ]
+
+    result = run_test_case(
+        case,
+        session=browser_session,
+        story=story,
+        model=model,
+        guardrails=Guardrails(
+            [urlsplit(fixture_base_url).netloc], approvals=["send"], redactor=REDACTOR
+        ),
+    )
+
+    assert result.status is Status.PASS
+    assert len(result.evidence) == 1
+    evidence = result.evidence[0]
+    assert evidence.assertion == "assert_request"
+    assert evidence.passed is True
+    assert "HTTP 501" in evidence.evidence
+    assert any(tool["name"] == "assert_request" for tool in model.bound_tools)
+    brief = str(model.messages[0][-1].content)
+    assert "EXPECTED REQUESTS" in brief
+    assert "status=501" in brief
+
+
+def test_graph_uses_the_declared_status_when_the_model_omits_it(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    case = single_outcome_case(
+        "network-6", "Sending the form must POST to /vendor/products."
+    )
+    story = Story.model_validate(
+        {
+            "id": "post-form-present-default-status",
+            "title": "Post form",
+            "base_url": fixture_base_url,
+            "user_story": "As a tester I want the declared status checked.",
+            "acceptance_criteria": [
+                {
+                    "id": "ac-1",
+                    "criterion": "Sending the form must POST to /vendor/products.",
+                }
+            ],
+            "network_watch": [
+                {
+                    "method": "POST",
+                    "url_pattern": "/vendor/products",
+                    "expect": "present",
+                    "status": 501,
+                }
+            ],
+        }
+    )
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("navigate", url="/post-form.html"),
+        model.call("click", selector="#send"),
+        # The model omits the declared status; the spec value is authoritative.
+        model.call(
+            "assert_request",
+            method="POST",
+            url_pattern="/vendor/products",
+            outcome=1,
+        ),
+        model.call(
+            "finish",
+            verdict="pass",
+            reason="The expected POST was sent and returned HTTP 501.",
+        ),
+    ]
+
+    result = run_test_case(
+        case,
+        session=browser_session,
+        story=story,
+        model=model,
+        guardrails=Guardrails(
+            [urlsplit(fixture_base_url).netloc], approvals=["send"], redactor=REDACTOR
+        ),
+    )
+
+    assert result.status is Status.PASS
+    assert len(result.evidence) == 1
+    assert result.evidence[0].assertion == "assert_request"
+    assert result.evidence[0].passed is True
+    assert "HTTP 501" in result.evidence[0].evidence
+
+
+def test_graph_rejects_assert_request_for_a_forbidden_watch(
+    browser_session: BrowserSession, fixture_base_url: str
+) -> None:
+    case = single_outcome_case(
+        "network-5", "The form must not POST to /vendor/products."
+    )
+    story = Story.model_validate(
+        {
+            "id": "post-form-absent",
+            "title": "Post form",
+            "base_url": fixture_base_url,
+            "user_story": "As a tester I want forbidden submits blocked.",
+            "acceptance_criteria": [
+                {
+                    "id": "ac-1",
+                    "criterion": "The form must not POST to /vendor/products.",
+                }
+            ],
+            "network_watch": [
+                {"method": "POST", "url_pattern": "/vendor/products"}
+            ],
+        }
+    )
+    model = ScriptedModel([])
+    model.responses = [
+        model.call("navigate", url="/post-form.html"),
+        model.call("click", selector="#send"),
+        model.call(
+            "assert_request",
+            method="POST",
+            url_pattern="/vendor/products",
+            outcome=1,
+        ),
+        model.call("finish", verdict="fail", reason="The positive assertion was refused."),
+    ]
+
+    result = run_test_case(
+        case,
+        session=browser_session,
+        story=story,
+        model=model,
+        guardrails=Guardrails(
+            [urlsplit(fixture_base_url).netloc], approvals=["send"], redactor=REDACTOR
+        ),
+    )
+
+    assertion_step = next(
+        step for step in result.steps if step.tool == "assert_request"
+    )
+    assert assertion_step.ok is False
+    assert "not declared" in (assertion_step.error or "")
+    assert result.status is Status.FAIL
+
+
 def test_premature_pass_is_rejected_until_every_outcome_has_evidence(
     browser_session: BrowserSession, fixture_base_url: str
 ) -> None:

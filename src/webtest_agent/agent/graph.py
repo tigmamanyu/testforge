@@ -88,7 +88,7 @@ KNOWN_TOOL_NAMES: Final[frozenset[str]] = (
 )
 
 # Page actions that can send a network request. The graph marks the request log
-# immediately before one of these runs so `assert_no_request` only covers that
+# immediately before one of these runs so the network assertions only cover that
 # action and later. `wait_for` is deliberately absent: it is not an action and
 # must not reset the window. `wait_for_human` is listed because the human may
 # trigger a request, so the window starts before the human acts.
@@ -364,6 +364,34 @@ def tool_schemas() -> list[dict[str, Any]]:
                     "outcome": outcome,
                 },
                 "required": ["expected", "outcome"],
+            },
+        },
+        {
+            "name": "assert_request",
+            "description": (
+                "Assert that a request with the given method, URL pattern and "
+                "optional HTTP status was observed since your last page action. "
+                "Call it immediately after the action that should send a request."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "method": {"type": "string"},
+                    "url_pattern": {"type": "string"},
+                    "mode": match_mode,
+                    "status": {
+                        "type": "integer",
+                        "minimum": 100,
+                        "maximum": 599,
+                        "description": (
+                            "Expected HTTP response status; omit when the brief "
+                            "does not declare one."
+                        ),
+                    },
+                    "timeout_ms": timeout,
+                    "outcome": outcome,
+                },
+                "required": ["method", "url_pattern", "outcome"],
             },
         },
         {
@@ -1054,9 +1082,9 @@ def run_test_case(
 
     Unless ``assertions`` is supplied, a :class:`NetworkCapture` is created
     before the first observation and shared with the default ``Assertions``, so
-    ``assert_no_request`` can see every request from the first action. The
-    capture is not closed here: the session owns the page, and
-    :meth:`NetworkCapture.close` only stops its own recording.
+    ``assert_request`` and ``assert_no_request`` can see every request from the
+    first action. The capture is not closed here: the session owns the page,
+    and :meth:`NetworkCapture.close` only stops its own recording.
 
     ``max_model_retries`` extra attempts are made when the provider fails
     transiently (503/429/timeout), waiting ``model_retry_backoff_s`` and then
@@ -1290,6 +1318,62 @@ def _dispatch_action(call: ToolCall, runtime: _Runtime) -> _ToolOutcome:
     return _from_tool_result(name, result)
 
 
+def _declared_watch(
+    watches: Sequence[NetworkWatch],
+    *,
+    expect: str,
+    method: str,
+    pattern: str,
+    mode: str,
+    status: int | None,
+    tool: str,
+) -> NetworkWatch:
+    """Return the spec watch a network assertion is allowed to use."""
+    if not watches:
+        raise ToolArgumentError(
+            f"this spec declares no network_watch entries; {tool} cannot be used "
+            "in this case"
+        )
+    watch = next(
+        (
+            entry
+            for entry in watches
+            if entry.expect == expect
+            and (entry.method, entry.url_pattern, entry.mode, entry.status)
+            == (method, pattern, mode, status)
+        ),
+        None,
+    )
+    if watch is None and status is None:
+        # The status is optional in the tool schema: when the brief declares one
+        # and the model omits it, the declared watch is still authoritative.
+        candidates = [
+            entry
+            for entry in watches
+            if entry.expect == expect
+            and (entry.method, entry.url_pattern, entry.mode)
+            == (method, pattern, mode)
+        ]
+        if len(candidates) == 1:
+            watch = candidates[0]
+    if watch is not None:
+        return watch
+
+    requested = f"method={method} url_pattern={pattern} mode={mode}"
+    if expect == "present":
+        requested += f" status={status}"
+    declared = "; ".join(
+        f"expect={entry.expect} method={entry.method} "
+        f"url_pattern={entry.url_pattern} mode={entry.mode}"
+        + (f" status={entry.status}" if entry.status is not None else "")
+        for entry in watches
+    )
+    raise ToolArgumentError(
+        f"{expect} request {requested} is not declared in the spec; "
+        f"declared: {declared}"
+    )
+
+
 def _dispatch_assertion(call: ToolCall, runtime: _Runtime) -> _ToolOutcome:
     arguments = dict(call.arguments)
     name = call.name
@@ -1336,32 +1420,40 @@ def _dispatch_assertion(call: ToolCall, runtime: _Runtime) -> _ToolOutcome:
             mode=_match_mode(arguments),
             timeout_ms=timeout_ms,
         )
+    elif name == "assert_request":
+        method = _require_str(arguments, "method").strip().upper()
+        pattern = _require_str(arguments, "url_pattern", strip=False)
+        mode = _match_mode(arguments)
+        status = _optional_int(arguments, "status", minimum=100, maximum=599)
+        watch = _declared_watch(
+            runtime.network_watch,
+            expect="present",
+            method=method,
+            pattern=pattern,
+            mode=mode,
+            status=status,
+            tool="assert_request",
+        )
+        result = runtime.assertions.assert_request(
+            watch.method,
+            watch.url_pattern,
+            mode=watch.mode,
+            status=watch.status,
+            timeout_ms=timeout_ms,
+        )
     elif name == "assert_no_request":
         method = _require_str(arguments, "method").strip().upper()
         pattern = _require_str(arguments, "url_pattern", strip=False)
         mode = _match_mode(arguments)
-        if not runtime.network_watch:
-            raise ToolArgumentError(
-                "this spec declares no network_watch entries; assert_no_request cannot "
-                "be used in this case"
-            )
-        watch = next(
-            (
-                entry
-                for entry in runtime.network_watch
-                if (entry.method, entry.url_pattern, entry.mode) == (method, pattern, mode)
-            ),
-            None,
+        watch = _declared_watch(
+            runtime.network_watch,
+            expect="absent",
+            method=method,
+            pattern=pattern,
+            mode=mode,
+            status=None,
+            tool="assert_no_request",
         )
-        if watch is None:
-            declared = "; ".join(
-                f"method={entry.method} url_pattern={entry.url_pattern} mode={entry.mode}"
-                for entry in runtime.network_watch
-            )
-            raise ToolArgumentError(
-                f"method/url_pattern/mode {method}/{pattern}/{mode} is not declared in "
-                f"the spec; declared: {declared}"
-            )
         result = runtime.assertions.assert_no_request(
             watch.method, watch.url_pattern, mode=watch.mode, timeout_ms=timeout_ms
         )
@@ -1469,7 +1561,11 @@ def _optional_str(arguments: Mapping[str, Any], key: str) -> str | None:
 
 
 def _optional_int(
-    arguments: Mapping[str, Any], key: str, *, minimum: int | None = None
+    arguments: Mapping[str, Any],
+    key: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
 ) -> int | None:
     value = arguments.get(key)
     if value is None:
@@ -1477,6 +1573,8 @@ def _optional_int(
     number = _as_int(value, key)
     if minimum is not None and number < minimum:
         raise ToolArgumentError(f"'{key}' must be at least {minimum}.")
+    if maximum is not None and number > maximum:
+        raise ToolArgumentError(f"'{key}' must be at most {maximum}.")
     return number
 
 

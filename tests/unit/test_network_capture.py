@@ -1,4 +1,4 @@
-"""Unit tests for the request log behind the no-request assertion.
+"""Unit tests for the request log behind the network assertions.
 
 No browser is involved: a fake page stores the ``request`` handler and the
 tests call it directly, which keeps the module's contract testable without
@@ -23,6 +23,12 @@ class FakeRequest:
         self.resource_type = resource_type
 
 
+class FakeResponse:
+    def __init__(self, request: FakeRequest, status: int) -> None:
+        self.request = request
+        self.status = status
+
+
 class FakePage:
     def __init__(self) -> None:
         self.handlers: dict[str, object] = {}
@@ -34,6 +40,11 @@ class FakePage:
         handler = self.handlers["request"]
         assert callable(handler)
         handler(request)
+
+    def emit_response(self, response: FakeResponse) -> None:
+        handler = self.handlers["response"]
+        assert callable(handler)
+        handler(response)
 
 
 class FakeSession:
@@ -139,4 +150,66 @@ def test_records_is_the_whole_log_as_a_tuple() -> None:
 def test_a_record_has_no_header_or_body_field() -> None:
     names = {field.name for field in dataclasses.fields(RequestRecord)}
 
-    assert names == {"method", "url", "resource_type", "started_at"}
+    assert names == {"method", "url", "resource_type", "started_at", "status"}
+
+
+def test_the_capture_subscribes_to_the_response_event() -> None:
+    _, page = capture_with_page()
+
+    assert "response" in page.handlers
+
+
+def test_a_response_status_is_attached_to_its_request() -> None:
+    capture, page = capture_with_page()
+    request = FakeRequest("POST", "https://example.test/vendor/products")
+    page.emit(request)
+
+    assert capture.records[0].status is None
+
+    page.emit_response(FakeResponse(request, 201))
+
+    assert capture.records[0].status == 201
+
+
+def test_a_response_attaches_to_the_oldest_identical_request() -> None:
+    capture, page = capture_with_page()
+    first = FakeRequest("POST", "https://example.test/vendor/products")
+    second = FakeRequest("POST", "https://example.test/vendor/products")
+    page.emit(first)
+    page.emit(second)
+
+    page.emit_response(FakeResponse(first, 201))
+    page.emit_response(FakeResponse(second, 500))
+
+    assert [record.status for record in capture.records] == [201, 500]
+
+
+def test_a_response_with_an_equivalent_request_object_is_matched() -> None:
+    capture, page = capture_with_page()
+    page.emit(FakeRequest("POST", "https://example.test/vendor/products"))
+
+    # Playwright may wrap ``response.request`` in a new Python object.
+    page.emit_response(
+        FakeResponse(FakeRequest("POST", "https://example.test/vendor/products"), 201)
+    )
+
+    assert capture.records[0].status == 201
+
+
+def test_a_response_for_an_unknown_request_is_ignored() -> None:
+    capture, page = capture_with_page()
+
+    page.emit_response(FakeResponse(FakeRequest("GET", "https://example.test/other"), 200))
+
+    assert capture.records == ()
+
+
+def test_a_response_after_close_is_ignored() -> None:
+    capture, page = capture_with_page()
+    request = FakeRequest("POST", "https://example.test/vendor/products")
+    page.emit(request)
+
+    capture.close()
+    page.emit_response(FakeResponse(request, 201))
+
+    assert capture.records[0].status is None

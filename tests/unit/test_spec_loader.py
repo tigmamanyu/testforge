@@ -281,3 +281,60 @@ def test_loads_network_watch_entries_in_order() -> None:
     assert [watch.method for watch in story.network_watch] == ["POST", "PUT"]
     assert story.network_watch[0].description == "creating a product must not happen"
     assert story.network_watch[1].mode == "equals"
+    assert [watch.expect for watch in story.network_watch] == ["absent", "absent"]
+
+
+def test_loads_vendor_product_required_fields_spec() -> None:
+    story = load_spec(
+        REPO_ROOT / "specs" / "vendor_product_required_fields.yaml",
+        env={"BASE_URL": "http://localhost:8000"},
+    )
+    assert [criterion.id for criterion in story.acceptance_criteria] == [
+        "AC1",
+        "AC2",
+        "AC3",
+        "AC4",
+        "AC5",
+        "AC6",
+    ]
+    assert story.user_story.startswith("As a vendor")
+    assert story.start_path == "/login"
+    assert story.test_data["username"] == "{{VENDOR_USERNAME}}"
+    assert [(w.method, w.url_pattern, w.mode) for w in story.network_watch] == [
+        ("POST", "/vendor/products", "contains"),
+    ]
+
+
+def test_loads_vendor_create_product_spec() -> None:
+    story = load_spec(
+        REPO_ROOT / "specs" / "vendor_create_product.yaml",
+        env={"BASE_URL": "http://localhost:8000"},
+    )
+    assert [criterion.id for criterion in story.acceptance_criteria] == [
+        "AC1",
+        "AC2",
+        "AC3",
+        "AC4",
+        "AC5",
+        "AC6",
+    ]
+    assert story.human_actions == [
+        "upload_product_image: upload a product image using the image field on "
+        "the form, then confirm with yes/done in the terminal."
+    ]
+    assert [(w.method, w.url_pattern, w.mode, w.expect, w.status) for w in story.network_watch] == [
+        ("POST", "/products/", "contains", "present", 201),
+    ]
+
+
+def test_rejects_old_story_key_when_only_story_is_present() -> None:
+    text = (
+        "id: old-style\n"
+        "title: Old style\n"
+        "story: >\n"
+        "  As someone I want something.\n"
+        "base_url: http://localhost:8000\n"
+        'acceptance_criteria:\n  - id: AC1\n    criterion: "X"\n'
+    )
+    with pytest.raises(SpecError):
+        load_spec_text(text, env={})

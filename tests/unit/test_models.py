@@ -289,6 +289,51 @@ def test_network_watch_rejects_invalid_mode_and_regex() -> None:
         models.NetworkWatch.model_validate({"method": "POST", "url_pattern": "(", "mode": "regex"})
 
 
+def test_network_watch_defaults_to_an_absent_request() -> None:
+    watch = models.NetworkWatch.model_validate(
+        {"method": "POST", "url_pattern": "/vendor/products"}
+    )
+
+    assert watch.expect == "absent"
+    assert watch.status is None
+
+
+def test_network_watch_accepts_an_expected_request_with_a_status() -> None:
+    watch = models.NetworkWatch.model_validate(
+        {
+            "method": "post",
+            "url_pattern": "/vendor/products",
+            "expect": "present",
+            "status": 201,
+        }
+    )
+
+    assert watch.expect == "present"
+    assert watch.status == 201
+
+
+def test_network_watch_rejects_a_status_on_an_absent_request() -> None:
+    with pytest.raises(ValidationError, match="status is only valid"):
+        models.NetworkWatch.model_validate(
+            {
+                "method": "POST",
+                "url_pattern": "/vendor/products",
+                "status": 201,
+            }
+        )
+
+
+def test_network_watch_rejects_an_unknown_expectation() -> None:
+    with pytest.raises(ValidationError, match="expect"):
+        models.NetworkWatch.model_validate(
+            {
+                "method": "POST",
+                "url_pattern": "/vendor/products",
+                "expect": "maybe",
+            }
+        )
+
+
 def test_story_accepts_network_watch_and_human_actions_in_order() -> None:
     story = make_story(
         network_watch=[

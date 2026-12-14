@@ -131,6 +131,8 @@ tags: [smoke, auth]
 | `acceptance_criteria` | yes | At least one item, each with a unique `id` and a `criterion` sentence. |
 | `acceptance_criteria[].expect` | no | Observable outcome for the criterion: `url_path` and/or `text_visible`. Maps to the `assert_url` / `assert_text` tools. |
 | `test_data` | no | Key/value map (default `{}`). Values are made available to the agent when it types. |
+| `human_actions` | no | List of strings, each `<name>: <instruction>`, for work only a human can do. The agent pauses with `wait_for_human`. |
+| `network_watch` | no | Requests the agent may assert on; see §3.3. |
 | `hints` | no | Optional `known_routes` map and `out_of_scope` list that keep the agent from exploring unrelated pages. |
 | `limits` | no | Optional `max_steps` (1–200) that overrides `MAX_STEPS_PER_TEST` for this spec. |
 | `tags` | no | List of short labels (default `[]`). They are copied onto generated cases. |
@@ -143,7 +145,37 @@ acceptance-criterion ids are also rejected.
 `limits.max_steps` wins over `MAX_STEPS_PER_TEST` for that spec, and the prompt budget and
 guardrail cap use the same effective value.
 
-### 3.3 How to write good acceptance criteria
+### 3.3 Network watches
+
+`network_watch` declares HTTP requests the agent may assert on. The default is a
+forbidden request (`expect: absent`), proved with `assert_no_request`:
+
+```yaml
+network_watch:
+  - method: POST
+    url_pattern: /vendor/products
+    mode: contains
+    description: An incomplete form must not create a product.
+```
+
+Use `expect: present` to prove an action sent a request. Add `status` when the
+response code is part of the requirement; it is checked with `assert_request`:
+
+```yaml
+network_watch:
+  - method: POST
+    url_pattern: /vendor/products
+    mode: contains
+    expect: present
+    status: 201
+    description: Creating a product returns 201.
+```
+
+`status` is only valid for `expect: present`. The assertion window starts at the
+last page action, so call the network assertion immediately after the action
+that sends (or must not send) the request.
+
+### 3.4 How to write good acceptance criteria
 
 Acceptance criteria are the contract the agent must prove. Write small, observable statements:
 
@@ -170,7 +202,7 @@ Practical rules:
 6. **Keep the app state reachable from `base_url`.** Mention required preconditions in the
    story (for example, "the user already has an account").
 
-### 3.4 Two placeholder syntaxes (important)
+### 3.5 Two placeholder syntaxes (important)
 
 | Syntax | Where | Meaning |
 |---|---|---|

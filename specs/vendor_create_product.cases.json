@@ -1,0 +1,258 @@
+{
+  "spec_id": "vendor-product-creation",
+  "title": "Vendor creates a product with valid details and an uploaded image",
+  "base_url": "http://192.168.0.135:8080",
+  "model": "gemini-3.5-flash-lite",
+  "generated_count": 8,
+  "approved_count": 8,
+  "dropped_count": 0,
+  "dropped_case_ids": [],
+  "edited_case_ids": [],
+  "cases": [
+    {
+      "id": "tc-01-vendor-successful-login-and-dashboard-re",
+      "title": "Vendor successful login and dashboard redirect",
+      "goal": "Verify that a vendor can log in successfully and land on the vendor dashboard.",
+      "preconditions": [
+        "Vendor account exists and is active"
+      ],
+      "expected": [
+        "URL path is /vendor/dashboard",
+        "Visible text contains Dashboard"
+      ],
+      "data": {
+        "username": "{{VENDOR_USERNAME}}",
+        "password": "{{VENDOR_PASSWORD}}",
+        "product": {
+          "name": "<product name>",
+          "description": "<description>",
+          "price": "<price>"
+        }
+      },
+      "tags": [
+        "vendor",
+        "product",
+        "create",
+        "happy-path",
+        "human-in-the-loop",
+        "positive",
+        "login"
+      ]
+    },
+    {
+      "id": "tc-02-navigate-from-dashboard-to-add-product-f",
+      "title": "Navigate from dashboard to add product form",
+      "goal": "Verify that clicking Add Product on the dashboard opens the new product creation page.",
+      "preconditions": [
+        "Vendor is logged in and located on /vendor/dashboard"
+      ],
+      "expected": [
+        "URL path is /vendor/products/new",
+        "Visible text contains Add Product"
+      ],
+      "data": {
+        "username": "{{VENDOR_USERNAME}}",
+        "password": "{{VENDOR_PASSWORD}}",
+        "product": {
+          "name": "<product name>",
+          "description": "<description>",
+          "price": "<price>"
+        }
+      },
+      "tags": [
+        "vendor",
+        "product",
+        "create",
+        "happy-path",
+        "human-in-the-loop",
+        "positive",
+        "navigation"
+      ]
+    },
+    {
+      "id": "tc-03-fill-product-form-with-valid-details",
+      "title": "Fill product form with valid details",
+      "goal": "Verify that the product form accepts all valid test data values without validation errors.",
+      "preconditions": [
+        "Vendor is on /vendor/products/new"
+      ],
+      "expected": [
+        "Form fields contain the entered test data values",
+        "Absence of validation error messages"
+      ],
+      "data": {
+        "username": "{{VENDOR_USERNAME}}",
+        "password": "{{VENDOR_PASSWORD}}",
+        "product": {
+          "name": "<product name>",
+          "description": "<description>",
+          "price": "<price>"
+        },
+        "name": "Test Product Name",
+        "description": "Test Product Description",
+        "price": "19.99"
+      },
+      "tags": [
+        "vendor",
+        "product",
+        "create",
+        "happy-path",
+        "human-in-the-loop",
+        "positive",
+        "form"
+      ]
+    },
+    {
+      "id": "tc-04-attach-product-image-and-click-create-pr",
+      "title": "Attach product image and click create product",
+      "goal": "Verify that confirming an image upload shows the attachment and allows clicking Create Product to submit.",
+      "preconditions": [
+        "Vendor is on /vendor/products/new with valid details filled"
+      ],
+      "expected": [
+        "Image is visible as attached on the form",
+        "Create Product button is enabled and clickable"
+      ],
+      "data": {
+        "username": "{{VENDOR_USERNAME}}",
+        "password": "{{VENDOR_PASSWORD}}",
+        "product": {
+          "name": "<product name>",
+          "description": "<description>",
+          "price": "<price>"
+        }
+      },
+      "tags": [
+        "vendor",
+        "product",
+        "create",
+        "happy-path",
+        "human-in-the-loop",
+        "positive"
+      ]
+    },
+    {
+      "id": "tc-05-successful-product-creation-redirects-to",
+      "title": "Successful product creation redirects to products list",
+      "goal": "Verify that after successful creation, the vendor lands on /vendor/products.",
+      "preconditions": [
+        "Vendor has filled the product form and attached an image"
+      ],
+      "expected": [
+        "URL path is /vendor/products",
+        "Visible text contains Products"
+      ],
+      "data": {
+        "username": "{{VENDOR_USERNAME}}",
+        "password": "{{VENDOR_PASSWORD}}",
+        "product": {
+          "name": "<product name>",
+          "description": "<description>",
+          "price": "<price>"
+        }
+      },
+      "tags": [
+        "vendor",
+        "product",
+        "create",
+        "happy-path",
+        "human-in-the-loop",
+        "positive"
+      ]
+    },
+    {
+      "id": "tc-06-create-product-sends-api-request-with-st",
+      "title": "Create product sends API request with status 201",
+      "goal": "Verify that clicking Create Product sends a POST request to the create-product API returning status 201.",
+      "preconditions": [
+        "Vendor is ready to submit the valid product form with an image"
+      ],
+      "expected": [
+        "Network request method is POST for the create-product endpoint",
+        "Network response status code is 201"
+      ],
+      "data": {
+        "username": "{{VENDOR_USERNAME}}",
+        "password": "{{VENDOR_PASSWORD}}",
+        "product": {
+          "name": "<product name>",
+          "description": "<description>",
+          "price": "<price>"
+        }
+      },
+      "tags": [
+        "vendor",
+        "product",
+        "create",
+        "happy-path",
+        "human-in-the-loop",
+        "positive",
+        "network_watch"
+      ]
+    },
+    {
+      "id": "tc-07-submit-product-form-with-missing-require",
+      "title": "Submit product form with missing required fields",
+      "goal": "Verify that submitting the product form with empty required fields rejects creation and shows validation errors.",
+      "preconditions": [
+        "Vendor is on /vendor/products/new"
+      ],
+      "expected": [
+        "URL path remains /vendor/products/new",
+        "Visible text contains error message for required fields"
+      ],
+      "data": {
+        "username": "{{VENDOR_USERNAME}}",
+        "password": "{{VENDOR_PASSWORD}}",
+        "product": {
+          "name": "<product name>",
+          "description": "<description>",
+          "price": "<price>"
+        },
+        "name": "",
+        "description": "",
+        "price": ""
+      },
+      "tags": [
+        "vendor",
+        "product",
+        "create",
+        "happy-path",
+        "human-in-the-loop",
+        "negative"
+      ]
+    },
+    {
+      "id": "tc-08-submit-product-form-with-boundary-minimu",
+      "title": "Submit product form with boundary minimum price",
+      "goal": "Verify form handling when price is set to boundary minimum value of zero or lowest acceptable format.",
+      "preconditions": [
+        "Vendor is on /vendor/products/new"
+      ],
+      "expected": [
+        "Form fields accept the boundary price value",
+        "Absence of unexpected validation errors"
+      ],
+      "data": {
+        "username": "{{VENDOR_USERNAME}}",
+        "password": "{{VENDOR_PASSWORD}}",
+        "product": {
+          "name": "<product name>",
+          "description": "<description>",
+          "price": "<price>"
+        },
+        "name": "Min Price Item",
+        "description": "Boundary description",
+        "price": "0.00"
+      },
+      "tags": [
+        "vendor",
+        "product",
+        "create",
+        "happy-path",
+        "human-in-the-loop",
+        "boundary"
+      ]
+    }
+  ]
+}

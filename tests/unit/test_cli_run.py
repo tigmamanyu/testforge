@@ -19,7 +19,9 @@ from webtest_agent.models import TestResult as ResultModel
 from webtest_agent.models import TestStatus as Status
 from webtest_agent.reporting.json_report import write_json_report
 from webtest_agent.review import ReviewResult
+from webtest_agent.reporting.human_prompt import ConsoleHumanActionPrompt
 from webtest_agent.safety.approval import DenyingApprover
+from webtest_agent.safety.human import NonInteractiveHumanActionPrompt
 
 runner = CliRunner()
 
@@ -156,6 +158,7 @@ def test_run_executes_approved_cases_and_writes_json_and_junit(
     assert outcome.exit_code == 0, outcome.output
     assert len(calls) == 1
     assert [case.id for case in calls[0]["cases"]] == ["tc-01-login"]
+    assert isinstance(calls[0]["human_prompt"], ConsoleHumanActionPrompt)
 
     run_root = tmp_path / "runs" / "cli-run"
     results = json.loads((run_root / "results.json").read_text(encoding="utf-8"))
@@ -205,6 +208,7 @@ def test_run_preapproves_categories_and_denies_by_default(
     assert outcome.exit_code == 0, outcome.output
     assert calls[0]["approvals"] == ("pay",)
     assert isinstance(calls[0]["approver"], DenyingApprover)
+    assert isinstance(calls[0]["human_prompt"], NonInteractiveHumanActionPrompt)
     assert "Pre-approved categories: pay" in outcome.output
 
 

@@ -1,0 +1,146 @@
+{
+  "spec_id": "vendor-product-required-fields",
+  "title": "Vendor cannot create a product with required fields missing",
+  "base_url": "http://192.168.0.135:8080",
+  "model": "gemini-3.5-flash-lite",
+  "generated_count": 6,
+  "approved_count": 6,
+  "dropped_count": 0,
+  "dropped_case_ids": [],
+  "edited_case_ids": [],
+  "cases": [
+    {
+      "id": "tc-01-vendor-successful-login",
+      "title": "Vendor successful login",
+      "goal": "Verify that the vendor can log in successfully and land on the vendor dashboard.",
+      "preconditions": [
+        "User is on the login page"
+      ],
+      "expected": [
+        "URL is http://192.168.0.135:8080/vendor/dashboard",
+        "Visible text contains Dashboard"
+      ],
+      "data": {
+        "username": "{{VENDOR_USERNAME}}",
+        "password": "{{VENDOR_PASSWORD}}"
+      },
+      "tags": [
+        "vendor",
+        "product",
+        "form-validation",
+        "negative",
+        "positive",
+        "login"
+      ]
+    },
+    {
+      "id": "tc-02-navigate-to-add-product-form",
+      "title": "Navigate to Add Product form",
+      "goal": "Verify that clicking Add Product on the dashboard opens the new product creation page.",
+      "preconditions": [
+        "Vendor is logged in and on the vendor dashboard"
+      ],
+      "expected": [
+        "URL is http://192.168.0.135:8080/vendor/products/new",
+        "Visible text contains Add Product"
+      ],
+      "data": {
+        "username": "{{VENDOR_USERNAME}}",
+        "password": "{{VENDOR_PASSWORD}}"
+      },
+      "tags": [
+        "vendor",
+        "product",
+        "form-validation",
+        "negative",
+        "positive"
+      ]
+    },
+    {
+      "id": "tc-03-submit-add-product-form-with-all-require",
+      "title": "Submit Add Product form with all required fields empty",
+      "goal": "Verify that clicking Create Product with empty required fields blocks submission and keeps the user on the new product page.",
+      "preconditions": [
+        "Vendor is on http://192.168.0.135:8080/vendor/products/new with all fields empty"
+      ],
+      "expected": [
+        "URL is http://192.168.0.135:8080/vendor/products/new"
+      ],
+      "data": {
+        "username": "{{VENDOR_USERNAME}}",
+        "password": "{{VENDOR_PASSWORD}}"
+      },
+      "tags": [
+        "vendor",
+        "product",
+        "form-validation",
+        "negative",
+        "boundary"
+      ]
+    },
+    {
+      "id": "tc-04-validation-message-on-first-empty-requir",
+      "title": "Validation message on first empty required field",
+      "goal": "Verify that submitting an empty form shows the validation message on the first empty required field and focuses it.",
+      "preconditions": [
+        "Vendor is on http://192.168.0.135:8080/vendor/products/new"
+      ],
+      "expected": [
+        "Visible text contains Please fill out this field."
+      ],
+      "data": {
+        "username": "{{VENDOR_USERNAME}}",
+        "password": "{{VENDOR_PASSWORD}}"
+      },
+      "tags": [
+        "vendor",
+        "product",
+        "form-validation",
+        "negative"
+      ]
+    },
+    {
+      "id": "tc-05-validation-message-on-the-next-missing-r",
+      "title": "Validation message on the next missing required field when prior fields are filled",
+      "goal": "Verify that when earlier required fields are filled and a later one is empty, the validation message appears on that later field.",
+      "preconditions": [
+        "Vendor is on http://192.168.0.135:8080/vendor/products/new with some initial required fields filled"
+      ],
+      "expected": [
+        "Visible text contains Please fill out this field."
+      ],
+      "data": {
+        "username": "{{VENDOR_USERNAME}}",
+        "password": "{{VENDOR_PASSWORD}}",
+        "product_name": "Test Product"
+      },
+      "tags": [
+        "vendor",
+        "product",
+        "form-validation",
+        "negative"
+      ]
+    },
+    {
+      "id": "tc-06-no-api-request-sent-when-required-fields",
+      "title": "No API request sent when required fields are empty",
+      "goal": "Verify that no create-product API request is triggered while required fields remain empty.",
+      "preconditions": [
+        "Vendor is on http://192.168.0.135:8080/vendor/products/new with empty required fields"
+      ],
+      "expected": [
+        "URL is http://192.168.0.135:8080/vendor/products/new"
+      ],
+      "data": {
+        "username": "{{VENDOR_USERNAME}}",
+        "password": "{{VENDOR_PASSWORD}}"
+      },
+      "tags": [
+        "vendor",
+        "product",
+        "form-validation",
+        "negative"
+      ]
+    }
+  ]
+}

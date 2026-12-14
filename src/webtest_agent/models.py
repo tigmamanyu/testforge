@@ -124,11 +124,19 @@ class Limits(_SpecModel):
 
 
 class NetworkWatch(_SpecModel):
-    """A request the story says must not be sent for a negative assertion."""
+    """A request the story expects to be sent, or expects not to be sent.
+
+    ``expect`` defaults to ``"absent"``, so existing specs keep their
+    "forbidden request" meaning. A ``"present"`` entry is a positive assertion
+    and may carry the HTTP ``status`` the response must have. ``status`` is
+    meaningless for a forbidden request and is rejected there.
+    """
 
     method: NonEmptyStr
     url_pattern: NonEmptyStr
     mode: Literal["contains", "equals", "regex"] = "contains"
+    expect: Literal["present", "absent"] = "absent"
+    status: int | None = Field(default=None, ge=100, le=599)
     description: str = ""
 
     @field_validator("method")
@@ -144,12 +152,14 @@ class NetworkWatch(_SpecModel):
         return value
 
     @model_validator(mode="after")
-    def _valid_pattern(self) -> NetworkWatch:
+    def _valid_watch(self) -> NetworkWatch:
         if self.mode == "regex":
             try:
                 re.compile(self.url_pattern)
             except re.error as error:
                 raise ValueError(f"invalid url_pattern regex: {error}") from error
+        if self.status is not None and self.expect != "present":
+            raise ValueError("status is only valid when expect is 'present'")
         return self
 
 

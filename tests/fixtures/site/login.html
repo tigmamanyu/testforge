@@ -28,6 +28,11 @@
     </form>
 
     <script>
+      const next = new URLSearchParams(window.location.search).get("next");
+      if (next && next.startsWith("/")) {
+        document.getElementById("login-form").action = next;
+      }
+
       // Tiny client-side validation so a submit can either navigate or show
       // an error; both paths are exercised by the integration tests.
       document.getElementById("login-form").addEventListener("submit", (event) => {

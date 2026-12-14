@@ -51,6 +51,7 @@ from webtest_agent.models import (
 )
 from webtest_agent.safety.approval import ApprovalLedger, Approver, RunAbortedError
 from webtest_agent.safety.guardrails import Guardrails
+from webtest_agent.safety.human import HumanActionPrompt
 from webtest_agent.safety.redact import SecretRedactor
 from webtest_agent.telemetry.otel import TelemetryRecorder
 
@@ -128,6 +129,7 @@ class TestRunner:
         telemetry: TelemetryRecorder | None = None,
         approver: Approver | None = None,
         approvals: Iterable[str] = (),
+        human_prompt: HumanActionPrompt | None = None,
     ) -> None:
         if max_attempts < 1:
             raise HarnessConfigError("max_attempts must be at least 1")
@@ -162,6 +164,7 @@ class TestRunner:
             if approver is not None or preapproved
             else None
         )
+        self.human_prompt = human_prompt
         self._aborted = False
         self._manager = manager
         self._owns_manager = manager is None
@@ -381,6 +384,7 @@ class TestRunner:
                 on_step=record_step,
                 redactor=self.redactor,
                 telemetry=telemetry,
+                human_prompt=self.human_prompt,
             )
             outcome = AttemptOutcome(
                 status=result.status,
@@ -516,6 +520,7 @@ def run_cases(
     telemetry: TelemetryRecorder | None = None,
     approver: Approver | None = None,
     approvals: Iterable[str] = (),
+    human_prompt: HumanActionPrompt | None = None,
 ) -> RunReport:
     """Run approved cases sequentially and return the app verdict.
 
@@ -526,6 +531,8 @@ def run_cases(
 
     ``manager`` lets a caller share an existing Chromium process (tests and the
     CLI); the runner only closes a manager it created itself.
+
+    With no ``human_prompt``, ``wait_for_human`` refuses in every case.
     """
     if model is not None and model_factory is not None:
         raise HarnessConfigError("pass either model or model_factory, not both")
@@ -581,6 +588,7 @@ def run_cases(
         telemetry=telemetry,
         approver=approver,
         approvals=approvals,
+        human_prompt=human_prompt,
     )
     try:
         return runner.run(cases)

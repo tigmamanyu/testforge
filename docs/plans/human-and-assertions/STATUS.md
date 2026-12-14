@@ -60,6 +60,13 @@ Plan: `plans/human-and-assertions/OVERVIEW.md`.
 Newest entry first. One or two lines per task: what changed, what the next
 session must know, and any manual check result.
 
+- **Extension (human-approved, positive network watches)** — `NetworkWatch` now
+  has `expect: present|absent` (default `absent`) and an optional `status` that
+  is only valid for `present`. `assert_request` checks a sent request and its
+  HTTP status; the capture reads Playwright's `response` event for that status
+  only (still no headers/bodies). The vendor create spec now proves
+  `POST /products/` returned 201. Targeted unit/integration tests pass; the two
+  pre-existing repeat-guard tests stay red.
 - **TASK-08 done** — `wait_for_human` is in `BROWSER_TOOL_NAMES`, the graph
   schema/dispatch, `_action_summary`, `NON_IDEMPOTENT_TOOL_NAMES`,
   `agent_meta/tools.json`, and `NON_RETRYABLE_ERROR_MARKERS` (`human reported`);

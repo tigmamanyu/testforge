@@ -54,6 +54,7 @@ ASSERTION_TOOL_NAMES: Final = (
     "assert_count",
     "assert_checked",
     "assert_validation_message",
+    "assert_request",
     "assert_no_request",
 )
 
@@ -111,7 +112,8 @@ wait_for_human.
 - navigate accepts an absolute URL on an allowed host or a path relative to the \
 base URL.
 - Evidence: assert_url, assert_visible, assert_not_visible, assert_text, \
-assert_count, assert_checked, assert_validation_message, assert_no_request.
+assert_count, assert_checked, assert_validation_message, assert_request, \
+assert_no_request.
 - Use assert_checked for checkboxes and radios: expected=true (the default) \
 proves a match is checked, expected=false proves none of the matches is.
 - screenshot saves a file for the harness and is not visible to you; do not call \
@@ -131,12 +133,16 @@ assertion before the test can pass.
 - assert_validation_message reads the browser's native validation message on \
 the focused form field; field=<selector> (optional) pins which field must be \
 focused.
+- assert_request(method, url_pattern, status) checks that a request from the \
+brief was sent since your last page action, optionally with the declared HTTP \
+response status. Use the exact values from the brief; never invent a pattern or \
+status.
 - assert_no_request(method, url_pattern) checks the request log since your \
 last page action. Use the exact method and URL pattern from the brief; never \
 invent a pattern.
-- Call assert_no_request immediately after the action that should not send \
-a request. wait_for and assert_* do not reset the window, but any new page \
-action does.
+- Call a network assertion immediately after the action that should send or \
+must not send a request. wait_for and assert_* do not reset the window, but any \
+new page action does.
 - A validation message alone does not prove submission was blocked: pair it \
 with assert_url (the URL did not change), assert_text or assert_no_request.
 
@@ -333,14 +339,30 @@ def build_case_prompt(
         lines.extend(["", f"START PAGE: {start_url}"])
     if allowed_hosts:
         lines.extend(["", f"ALLOWED HOSTS: {', '.join(allowed_hosts)}"])
-    if network_watch:
+    expected_requests = [entry for entry in network_watch if entry.expect == "present"]
+    forbidden_requests = [entry for entry in network_watch if entry.expect == "absent"]
+    if expected_requests:
+        lines.extend(
+            [
+                "",
+                "EXPECTED REQUESTS (use these exact values with assert_request):",
+            ]
+        )
+        for entry in expected_requests:
+            status = f" status={entry.status}" if entry.status is not None else ""
+            description = entry.description.strip() or "must be sent"
+            lines.append(
+                f"- method={entry.method} url_pattern={entry.url_pattern} "
+                f"mode={entry.mode}{status} — {description}"
+            )
+    if forbidden_requests:
         lines.extend(
             [
                 "",
                 "FORBIDDEN REQUESTS (use these exact values with assert_no_request):",
             ]
         )
-        for entry in network_watch:
+        for entry in forbidden_requests:
             description = entry.description.strip() or "must not be sent"
             lines.append(
                 f"- method={entry.method} url_pattern={entry.url_pattern} "

@@ -377,6 +377,112 @@ def test_assert_validation_message_reports_bad_selectors(
     assert result.error is not None
 
 
+def test_assert_request_passes_when_the_post_and_status_are_observed(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions, _ = no_request_assertions(browser_session)
+    tools.navigate("/post-form.html")
+    assertions.mark_network()
+
+    tools.click("#send")
+    result = assertions.assert_request("POST", "/vendor/products", status=501)
+
+    assert result.passed is True
+    assert result.error is None
+    assert "POST" in result.evidence
+    assert "/vendor/products" in result.evidence
+    assert "HTTP 501" in result.evidence
+
+
+def test_assert_request_fails_when_no_matching_request_was_sent(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions, _ = no_request_assertions(browser_session)
+    tools.navigate("/validation.html")
+    assertions.mark_network()
+
+    tools.click("#create")
+    result = assertions.assert_request("POST", "/vendor/products")
+
+    assert result.passed is False
+    assert result.error is None
+    assert "no POST request matching" in result.evidence
+
+
+def test_assert_request_fails_when_the_status_does_not_match(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions, _ = no_request_assertions(browser_session)
+    tools.navigate("/post-form.html")
+    assertions.mark_network()
+
+    tools.click("#send")
+    result = assertions.assert_request("POST", "/vendor/products", status=201)
+
+    assert result.passed is False
+    assert result.error is None
+    assert "HTTP 501" in result.evidence
+    assert "no response had status 201" in result.evidence
+
+
+def test_assert_request_supports_regex_matching(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions, _ = no_request_assertions(browser_session)
+    tools.navigate("/post-form.html")
+    assertions.mark_network()
+
+    tools.click("#send")
+    result = assertions.assert_request(
+        "POST", r"/vendor/products$", mode="regex", status=501
+    )
+
+    assert result.passed is True
+    assert result.error is None
+
+
+def test_assert_request_requires_a_marked_action(
+    browser_session: BrowserSession,
+) -> None:
+    _, capture = no_request_assertions(browser_session)
+    assertions = Assertions(browser_session, network=capture)
+
+    result = assertions.assert_request("POST", "/vendor/products")
+
+    assert result.passed is False
+    assert result.error is not None
+    assert "no action has been marked" in result.error
+
+
+def test_assert_request_requires_a_capture(browser_session: BrowserSession) -> None:
+    assertions = Assertions(browser_session)
+
+    result = assertions.assert_request("POST", "/vendor/products")
+
+    assert result.passed is False
+    assert result.error is not None
+    assert "network capture is not configured" in result.error
+
+
+def test_assert_request_rejects_an_invalid_status(
+    browser_session: BrowserSession,
+) -> None:
+    tools = BrowserTools(browser_session)
+    assertions, _ = no_request_assertions(browser_session)
+    tools.navigate("/post-form.html")
+    assertions.mark_network()
+
+    result = assertions.assert_request("POST", "/vendor/products", status=99)
+
+    assert result.passed is False
+    assert result.error is not None
+    assert "status must be an HTTP status code" in result.error
+
+
 def test_assert_no_request_fails_when_the_post_was_sent(
     browser_session: BrowserSession,
 ) -> None:

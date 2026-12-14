@@ -37,11 +37,14 @@ _EVIDENCE_CHARS = 300
 _POLL_INTERVAL_S = 0.1
 _MATCH_MODES = frozenset({"contains", "equals", "regex"})
 
-# A request may start after the action returns, so the no-request window is
-# never shorter than the minimum even when the model asks for no wait at all.
+# A request may start after the action returns, so a network window is never
+# shorter than the minimum even when the model asks for no wait at all. A
+# positive assertion waits a little longer by default because it also waits for
+# the response status.
 _NO_REQUEST_WINDOW_MS = 500
-_NO_REQUEST_MIN_WINDOW_MS = 250
-_NO_REQUEST_POLL_MS = 50
+_REQUEST_WINDOW_MS = 1000
+_NETWORK_MIN_WINDOW_MS = 250
+_NETWORK_POLL_MS = 50
 
 # One round trip reads everything needed to judge the focused element. Keys are
 # limited to what the verdict and evidence use; the script never reads input
@@ -401,11 +404,138 @@ class Assertions:
         """Record the request-log position just before an action runs.
 
         The graph calls this immediately before an action that can send a
-        request, so :meth:`assert_no_request` only looks at requests started by
-        that action and later. Without a configured capture this does nothing.
+        request, so :meth:`assert_request` and :meth:`assert_no_request` only
+        look at requests started by that action and later. Without a configured
+        capture this does nothing.
         """
         if self.network is not None:
             self._network_mark = self.network.mark()
+
+    def assert_request(
+        self,
+        method: str,
+        url_pattern: str,
+        *,
+        mode: MatchMode = "contains",
+        status: int | None = None,
+        timeout_ms: int | None = None,
+    ) -> AssertionResult:
+        """Check that a matching request was sent after the last marked action.
+
+        When ``status`` is given, the request must also have received that HTTP
+        response status; otherwise the assertion waits for the response and
+        fails if it never arrives with that status.
+
+        The window starts at the **last action mark**, not at case start. A
+        later action resets it; ``wait_for`` and ``assert_*`` calls do not. The
+        wait uses ``page.wait_for_timeout`` for the same reason as
+        :meth:`assert_no_request`: a sync Playwright page only dispatches
+        network events while a Playwright call is running.
+        """
+        started = time.perf_counter()
+        if self.network is None:
+            message = "network capture is not configured"
+            return self._result(
+                "assert_request", False, message, started=started, error=message
+            )
+        if self._network_mark is None:
+            message = (
+                "no action has been marked yet; call an action before assert_request"
+            )
+            return self._result(
+                "assert_request", False, message, started=started, error=message
+            )
+        method = method.strip().upper()
+        if not method:
+            message = "method must not be empty"
+            return self._result(
+                "assert_request", False, message, started=started, error=message
+            )
+        invalid = _validate_mode(mode, url_pattern)
+        if invalid is not None:
+            return self._result(
+                "assert_request", False, invalid, started=started, error=invalid
+            )
+        if status is not None and not 100 <= status <= 599:
+            message = "status must be an HTTP status code between 100 and 599"
+            return self._result(
+                "assert_request", False, message, started=started, error=message
+            )
+        if timeout_ms is None:
+            window_ms = _REQUEST_WINDOW_MS
+        elif timeout_ms < 0:
+            raise ValueError("timeout_ms must not be negative")
+        else:
+            window_ms = timeout_ms
+        window_ms = max(window_ms, _NETWORK_MIN_WINDOW_MS)
+        deadline = time.perf_counter() + window_ms / 1000
+
+        records: tuple[RequestRecord, ...] = ()
+        candidates: list[RequestRecord] = []
+        matching: list[RequestRecord] = []
+        try:
+            while True:
+                records = self.network.since(self._network_mark)
+                candidates = [
+                    record
+                    for record in records
+                    if record.method == method
+                    and _matches(record.url, url_pattern, mode)
+                ]
+                matching = [
+                    record
+                    for record in candidates
+                    if status is None or record.status == status
+                ]
+                if matching or time.perf_counter() >= deadline:
+                    break
+                self.session.page.wait_for_timeout(_NETWORK_POLL_MS)
+        except PlaywrightError as error:
+            return self._result(
+                "assert_request",
+                False,
+                self._clip(f"could not check requests for {method} {url_pattern!r}"),
+                started=started,
+                error=short_error(error),
+            )
+
+        elapsed_ms = round((time.perf_counter() - started) * 1000)
+        if matching:
+            first = matching[0]
+            status_note = (
+                f" and received HTTP {first.status}" if status is not None else ""
+            )
+            evidence = (
+                f"{method} request matching {mode} {url_pattern!r} was sent in "
+                f"the {elapsed_ms}ms window since the last action{status_note}: "
+                f"{first.method} {first.url}"
+            )
+            for extra in matching[1:3]:
+                suffix = f" HTTP {extra.status}" if status is not None else ""
+                evidence += f"; also {extra.method} {extra.url}{suffix}"
+            return self._result(
+                "assert_request", True, evidence, started=started
+            )
+
+        if candidates:
+            observed = ", ".join(
+                "no response" if record.status is None else f"HTTP {record.status}"
+                for record in candidates[:3]
+            )
+            evidence = (
+                f"{method} request matching {mode} {url_pattern!r} was sent in "
+                f"the {elapsed_ms}ms window since the last action, but no "
+                f"response had status {status}; observed: {observed}"
+            )
+        else:
+            evidence = (
+                f"no {method} request matching {mode} {url_pattern!r} in the "
+                f"{elapsed_ms}ms window since the last action; observed "
+                f"{len(records)} request(s)"
+            )
+        return self._result(
+            "assert_request", False, evidence, started=started
+        )
 
     def assert_no_request(
         self,
@@ -458,7 +588,7 @@ class Assertions:
             raise ValueError("timeout_ms must not be negative")
         else:
             window_ms = timeout_ms
-        window_ms = max(window_ms, _NO_REQUEST_MIN_WINDOW_MS)
+        window_ms = max(window_ms, _NETWORK_MIN_WINDOW_MS)
         deadline = time.perf_counter() + window_ms / 1000
 
         records: tuple[RequestRecord, ...] = ()
@@ -474,7 +604,7 @@ class Assertions:
                 ]
                 if matching or time.perf_counter() >= deadline:
                     break
-                self.session.page.wait_for_timeout(_NO_REQUEST_POLL_MS)
+                self.session.page.wait_for_timeout(_NETWORK_POLL_MS)
         except PlaywrightError as error:
             return self._result(
                 "assert_no_request",

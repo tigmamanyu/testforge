@@ -1,0 +1,85 @@
+id: vendor-product-creation
+title: Vendor creates a product with valid details and an uploaded image
+
+user_story: >
+  As a vendor, I want to fill out the Add Product form with valid details,
+  upload a product image and submit it, so that my product is created and I am
+  taken to my products list.
+
+base_url: "${BASE_URL}"
+start_path: /login
+
+preconditions:
+  - A vendor account exists and is active.
+  - The product data below is valid and does not already exist for this vendor.
+
+test_data:
+  username: "{{VENDOR_USERNAME}}"
+  password: "{{VENDOR_PASSWORD}}"
+  # TODO: replace with your real form fields and values. Keep the keys matching
+  # the form labels so the agent can map each value to its field.
+  product:
+    name: "<product name>"
+    description: "<description>"
+    price: "<price>"
+    # add the remaining required fields here
+
+human_actions:
+  - >-
+    upload_product_image: upload a product image using the image field on the
+    form, then confirm with yes/done in the terminal.
+
+network_watch:
+  - method: POST
+    url_pattern: /products/
+    mode: contains
+    expect: present
+    status: 201
+    description: >-
+      Successful product creation returns 201 and the vendor lands on the
+      products list.
+
+# Exactly one test case: the whole flow, end to end.
+test_cases:
+  - id: TC1
+    title: Create a product end to end
+    goal: >
+      Log in as the vendor, open the Add Product form, fill it with the test
+      data, have the human upload the image, click "Create Product", and confirm
+      the vendor lands on the products list.
+    steps:
+      - Open /login and sign in with the vendor credentials.
+      - Confirm the vendor lands on /vendor/dashboard.
+      - Click the "Add Product" button and confirm the URL is /vendor/products/new.
+      - Fill every field of the product form from test_data.product.
+      - Pause for the human to upload the product image (upload_product_image) and wait for yes/done.
+      - After confirmation, check that the image is attached, then click "Create Product".
+      - Confirm the vendor is taken to /vendor/products.
+    expected:
+      - AC1
+      - AC2
+      - AC3
+      - AC4
+      - AC5
+      - AC6
+
+acceptance_criteria:
+  - id: AC1
+    criterion: After a successful login, the vendor lands on /vendor/dashboard.
+  - id: AC2
+    criterion: Clicking "Add Product" on the dashboard opens /vendor/products/new.
+  - id: AC3
+    criterion : The product form accepts all values from test_data.product without validation errors.
+  - id: AC4
+    criterion: After the human confirms the image upload, the form shows the image as attached, and "Create Product" can be clicked and submits the form.
+  - id: AC5
+    criterion: After successful creation, the vendor lands on /vendor/products.
+  - id: AC6
+    criterion: Clicking "Create Product" sends a POST request to the create-product API (network_watch) and it returns status 201.
+
+constraints:
+  - This test creates a real product. Run it only on the allowed test environment.
+  - Click "Create Product" only after the human has confirmed the image upload and the image is verified as attached.
+  - Click "Create Product" once. Do not resubmit if the result is unclear; report it as an error.
+
+tags: [vendor, product, create, happy-path, human-in-the-loop]

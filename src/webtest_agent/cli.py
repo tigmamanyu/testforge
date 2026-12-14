@@ -43,6 +43,7 @@ from webtest_agent.models import Story, TestCase, format_validation_error
 from webtest_agent.reporting import ReportError
 from webtest_agent.reporting.approval_prompt import ConsoleApprover
 from webtest_agent.reporting.console import RunConsole, print_summary
+from webtest_agent.reporting.human_prompt import ConsoleHumanActionPrompt
 from webtest_agent.reporting.json_report import load_json_report, write_json_report
 from webtest_agent.reporting.junit_report import write_junit_report
 from webtest_agent.review import (
@@ -54,6 +55,7 @@ from webtest_agent.review import (
 )
 from webtest_agent.safety.approval import DenyingApprover
 from webtest_agent.safety.guardrails import DEFAULT_BLOCKED_ACTION_PATTERNS
+from webtest_agent.safety.human import NonInteractiveHumanActionPrompt
 from webtest_agent.safety.redact import SecretRedactor
 from webtest_agent.spec_loader import SpecError, load_spec
 
@@ -438,6 +440,13 @@ def run(
             if non_interactive
             else ConsoleApprover(console=console, redactor=redactor, live=run_console)
         )
+        human_prompt = (
+            NonInteractiveHumanActionPrompt()
+            if non_interactive
+            else ConsoleHumanActionPrompt(
+                console=console, redactor=redactor, live=run_console
+            )
+        )
 
         with run_console:
             report = run_cases(
@@ -450,6 +459,7 @@ def run(
                 on_approval=run_console.on_approval,
                 approver=approver,
                 approvals=preapproved,
+                human_prompt=human_prompt,
             )
             run_console.finish(report)
 

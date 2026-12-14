@@ -107,18 +107,21 @@ class NetworkCapture:
 
 **Pattern source and the silent-pass guard**
 
-- `Story.network_watch: list[NetworkWatch]` declares each forbidden request
-  (`method`, `url_pattern`, `mode`, `description`). The method is upper-cased and
-  a `regex` pattern is compiled at load time.
+- `Story.network_watch: list[NetworkWatch]` declares each expected or forbidden
+  request (`method`, `url_pattern`, `mode`, `expect`, optional `status`,
+  `description`). `expect` defaults to `absent` (a forbidden request); a
+  `present` entry is a positive assertion and may require an HTTP `status`. The
+  method is upper-cased and a `regex` pattern is compiled at load time.
 - `Story.human_actions: list[str]` optionally marks the actions only a human can
   perform. `build_case_prompt` renders it as `HUMAN-ONLY ACTIONS`; the prompt
   restricts `wait_for_human` to those entries or to a browser-native dialog no
   tool can operate. This is a prompt contract, not a code gate (see open
   question 3).
-- `build_case_prompt` renders a `FORBIDDEN REQUESTS` section with the exact
-  triples. The prompt says to use them verbatim.
+- `build_case_prompt` renders `EXPECTED REQUESTS` (with `assert_request`) and
+  `FORBIDDEN REQUESTS` (`assert_no_request`) sections with the exact triples.
+  The prompt says to use them verbatim.
 - `_dispatch_assertion` rejects an undeclared triple with a step error listing
-  the declared triples. An empty `network_watch` rejects the tool entirely.
+  the declared triples. An empty `network_watch` rejects either tool entirely.
 - A declared-but-wrong pattern is caught by tests, not trusted: the integration
   tests include a positive control (a real POST fails the assertion) and the
   final task includes a negative control (a real POST through the declared

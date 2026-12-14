@@ -33,6 +33,7 @@ from webtest_agent.models import TestCase as CaseModel
 from webtest_agent.models import TestResult as ResultModel
 from webtest_agent.models import TestStatus as Status
 from webtest_agent.safety.approval import APPROVAL_POLICY_VERSION, RunAbortedError
+from webtest_agent.safety.human import HumanActionDecision, HumanActionRequest
 
 
 def make_settings(**overrides: object) -> Settings:
@@ -372,6 +373,55 @@ def test_run_cases_applies_the_story_max_steps_override(
     # The caller's settings object is not mutated.
     assert settings.max_steps_per_test == 5
     assert report.base_url == "http://story-host:9000"
+
+
+class _DummyHumanPrompt:
+    @property
+    def interactive(self) -> bool:
+        return True
+
+    def ask(self, request: HumanActionRequest) -> HumanActionDecision:
+        return HumanActionDecision(done=False, note="not used")
+
+
+def test_runner_stores_human_prompt(tmp_path: Path) -> None:
+    prompt = _DummyHumanPrompt()
+    runner, _ = make_runner(tmp_path, human_prompt=prompt)
+
+    assert runner.human_prompt is prompt
+
+
+def test_run_cases_forwards_human_prompt_to_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompt = _DummyHumanPrompt()
+    captured: dict[str, object] = {}
+
+    class StubRunner:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+        def run(self, cases: object) -> RunReport:
+            return RunReport(
+                run_id="run-1",
+                spec_id="spec",
+                base_url="http://localhost:5173",
+            )
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr("webtest_agent.harness.runner.TestRunner", StubRunner)
+
+    report = run_cases(
+        [make_case()],
+        settings=make_settings(),
+        runs_dir=tmp_path / "runs",
+        human_prompt=prompt,
+    )
+
+    assert captured["human_prompt"] is prompt
+    assert report.run_id == "run-1"
 
 
 def test_run_cases_requires_a_base_url(tmp_path: Path) -> None:

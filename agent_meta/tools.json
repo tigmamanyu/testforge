@@ -278,6 +278,36 @@
       }
     },
     {
+      "name": "assert_request",
+      "description": "Assert that a request with the given method, URL pattern and optional HTTP status was observed since your last page action. Call it immediately after the action that should send a request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "method": { "type": "string" },
+          "url_pattern": { "type": "string" },
+          "mode": {
+            "type": "string",
+            "enum": ["contains", "equals", "regex"]
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 599,
+            "description": "Expected HTTP response status; omit when the brief does not declare one."
+          },
+          "timeout_ms": { "type": "integer", "minimum": 0 },
+          "outcome": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["method", "url_pattern", "outcome"]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
       "name": "assert_no_request",
       "description": "Assert that no request with the given method and URL pattern was observed since your last page action. Call it immediately after the action that should not send a request.",
       "inputSchema": {

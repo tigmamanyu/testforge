@@ -1,13 +1,13 @@
 id: vendor-product-required-fields
 title: Vendor cannot create a product with required fields missing
 
-story: >
+user_story: >
   As a vendor, I want the Add Product form to block submission when a required
   field is empty and point me to the first missing one, so that incomplete
   products are never created.
 
 base_url: "${BASE_URL}"
-start_path: "${BASE_URL}/login"
+start_path: "/login"
 
 preconditions:
   - A vendor account exists and is active.
@@ -25,25 +25,32 @@ flow:
 
 acceptance_criteria:
   - id: AC1
-    text: After a successful login, the vendor lands on ${BASE_URL}/vendor/dashboard.
+    criterion: After a successful login, the vendor lands on ${BASE_URL}/vendor/dashboard.
   - id: AC2
-    text: Clicking "Add Product" on the dashboard opens ${BASE_URL}/vendor/products/new.
+    criterion: Clicking "Add Product" on the dashboard opens ${BASE_URL}/vendor/products/new.
   - id: AC3
-    text: >
+    criterion: >
       With every required field empty, clicking "Create Product" does not submit
       the form and the vendor stays on ${BASE_URL}/vendor/products/new.
   - id: AC4
-    text: >
+    criterion: >
       A blocked submission shows the browser validation message
       "Please fill out this field." on the first empty required field in form
       order, and that field receives focus.
   - id: AC5
-    text: >
+    criterion: >
       When earlier required fields are filled and a later one is empty, the
       message appears on that later field, the first one still missing.
   - id: AC6
-    text: >
+    criterion: >
       While any required field is empty, no create-product API request is sent.
+
+network_watch:
+  - method: POST
+    url_pattern: /vendor/products
+    mode: contains
+    description: >-
+      Creating a product must not happen while a required field is empty.
 
 constraints:
   - Never submit the form with all required fields filled; this story must not create a product.
