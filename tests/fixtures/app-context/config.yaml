@@ -1,0 +1,10 @@
+base_url: "http://localhost:5173"
+start_path: "/login"
+allowed_hosts: ["localhost"]
+test_accounts:
+  vendor:
+    username: "{{VENDOR_USERNAME}}"
+    password: "{{VENDOR_PASSWORD}}"
+  admin:
+    username: "{{ADMIN_USERNAME}}"
+    password: "{{ADMIN_PASSWORD}}"

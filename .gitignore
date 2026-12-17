@@ -27,3 +27,7 @@ runs/
 Thumbs.db
 .idea/
 .vscode/
+
+HITL_PLAN_INSTRUCTIONS.md
+PLANNING_INSTRUCTIONS.md
+docs/plans/

@@ -74,6 +74,12 @@ class RichPrompter:
             body.append("\nTags: ", style="bold")
             body.append(self._safe(", ".join(case.tags)))
 
+        body.append("\nRules: ", style="bold")
+        if case.rule_ids:
+            body.append(self._safe(", ".join(case.rule_ids)))
+        else:
+            body.append("none")
+
         body.append("\nPreconditions: ", style="bold")
         if case.preconditions:
             for number, item in enumerate(case.preconditions, start=1):
@@ -163,7 +169,7 @@ class ReviewResult:
 
 
 MENU = "[a]pprove  [e]dit  [d]rop  [A]pprove all remaining  [q]uit"
-EDIT_MENU = "[t]itle  [g]oal  [p]reconditions  [x]expected  [d]ata  [s]tags  [f]inish"
+EDIT_MENU = "[t]itle  [g]oal  [p]reconditions  [x]expected  [d]ata  [s]tags  [r]ules  [f]inish"
 
 
 class CaseReviewer:
@@ -253,7 +259,7 @@ class CaseReviewer:
             try:
                 candidate = self._apply_edit(updated, choice)
                 if candidate is None:
-                    self.prompter.warning("Unknown field; choose t, g, p, x, d, s or f.")
+                    self.prompter.warning("Unknown field; choose t, g, p, x, d, s, r or f.")
                     continue
                 updated = candidate
                 self.prompter.info(f"Updated {updated.id}.")
@@ -292,6 +298,12 @@ class CaseReviewer:
                 default=" | ".join(self._safe(item) for item in case.tags),
             )
             return _validated(case, {"tags": _parse_items(raw)})
+        if choice in {"r", "rules", "rule_ids"}:
+            raw = self.prompter.ask(
+                "New rule IDs (separate with ' | ', or a JSON list)",
+                default=" | ".join(self._safe(item) for item in case.rule_ids),
+            )
+            return _validated(case, {"rule_ids": _parse_items(raw)})
         return None
 
     def _safe(self, value: str) -> str:

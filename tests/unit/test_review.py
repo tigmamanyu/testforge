@@ -155,6 +155,49 @@ def test_edit_data_accepts_a_json_object() -> None:
     assert result.approved[0].data == {"username": "{{TEST_USERNAME}}"}
 
 
+def test_edit_rule_ids_sets_new_ids_and_marks_the_case_edited() -> None:
+    case = make_case()
+    prompter = ScriptedPrompter(["e", "r", "VENDOR-ADD-1 | VENDOR-ADD-2", "f", "a"])
+
+    result = CaseReviewer(prompter).review([case])
+
+    assert result.approved[0].rule_ids == ["VENDOR-ADD-1", "VENDOR-ADD-2"]
+    assert result.edited == ("tc-01-login",)
+
+
+def test_rich_prompter_show_case_renders_rule_ids() -> None:
+    buffer = StringIO()
+    console = Console(
+        file=buffer,
+        width=200,
+        force_terminal=False,
+        color_system=None,
+    )
+    prompter = RichPrompter(console=console)
+    case = make_case(rule_ids=["VENDOR-ADD-1", "VENDOR-ADD-2"])
+
+    prompter.show_case(case, index=1, total=1)
+
+    output = buffer.getvalue()
+    assert "Rules: VENDOR-ADD-1, VENDOR-ADD-2" in output
+
+
+def test_rich_prompter_show_case_renders_none_when_rule_ids_are_empty() -> None:
+    buffer = StringIO()
+    console = Console(
+        file=buffer,
+        width=200,
+        force_terminal=False,
+        color_system=None,
+    )
+    prompter = RichPrompter(console=console)
+
+    prompter.show_case(make_case(), index=1, total=1)
+
+    output = buffer.getvalue()
+    assert "Rules: none" in output
+
+
 def test_invalid_edit_is_rejected_and_the_case_is_kept() -> None:
     case = make_case()
     prompter = ScriptedPrompter(["e", "t", "", "f", "a"])
@@ -268,6 +311,30 @@ def test_write_review_writes_only_approved_cases_and_redacts(tmp_path: Path) -> 
     assert payload["dropped_count"] == 1
     assert payload["dropped_case_ids"] == ["tc-02-logout"]
     assert [case["id"] for case in payload["cases"]] == ["tc-01-login"]
+    assert payload["cases"][0]["data"]["password"] == "{{TEST_PASSWORD}}"
+
+
+def test_write_review_writes_rule_ids_and_redacts_secret_values(tmp_path: Path) -> None:
+    story = make_story()
+    first = make_case(
+        "tc-01-login",
+        rule_ids=["VENDOR-ADD-1"],
+        data={"password": "s3cret-value"},
+    )
+    second = make_case("tc-02-logout", rule_ids=["AUTH-2", "s3cret-value"])
+    result = ReviewResult(approved=(first, second))
+    target = tmp_path / "cases.json"
+    redactor = SecretRedactor({"{{TEST_PASSWORD}}": "s3cret-value"})
+
+    written = write_review(result, target, story=story, redactor=redactor)
+
+    text = written.read_text(encoding="utf-8")
+    payload = json.loads(text)
+    assert "s3cret-value" not in text
+    assert [case["rule_ids"] for case in payload["cases"]] == [
+        ["VENDOR-ADD-1"],
+        ["AUTH-2", "{{TEST_PASSWORD}}"],
+    ]
     assert payload["cases"][0]["data"]["password"] == "{{TEST_PASSWORD}}"
 
 

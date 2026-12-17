@@ -171,6 +171,58 @@ def test_test_case_applies_defaults() -> None:
     assert case.preconditions == []
     assert case.data == {}
     assert case.tags == []
+    assert case.rule_ids == []
+
+
+def test_test_case_defaults_rule_ids_for_old_cases_files() -> None:
+    case = models.TestCase.model_validate(
+        {
+            "id": "tc-1",
+            "title": "Login",
+            "goal": "Log in",
+            "expected": ["Dashboard is shown"],
+            "data": {"password": "{{TEST_PASSWORD}}"},
+            "tags": ["smoke"],
+        }
+    )
+
+    assert case.rule_ids == []
+
+
+def test_test_case_cleans_and_dedupes_rule_ids() -> None:
+    case = models.TestCase(
+        id="tc-1",
+        title="Login",
+        goal="Log in",
+        expected=["Dashboard is shown"],
+        rule_ids=[
+            " VENDOR-ADD-1 ",
+            "VENDOR-ADD-2",
+            "",
+            "VENDOR-ADD-1",
+            "  ",
+            "VENDOR-ADD-3",
+        ],
+    )
+
+    assert case.rule_ids == ["VENDOR-ADD-1", "VENDOR-ADD-2", "VENDOR-ADD-3"]
+
+
+@pytest.mark.parametrize(
+    "bad_rule_ids",
+    ["VENDOR-ADD-1", 42, {"VENDOR-ADD-1": True}],
+)
+def test_test_case_rejects_non_list_rule_ids(bad_rule_ids: object) -> None:
+    with pytest.raises(ValidationError, match="rule_ids"):
+        models.TestCase.model_validate(
+            {
+                "id": "tc-1",
+                "title": "Login",
+                "goal": "Log in",
+                "expected": ["Dashboard is shown"],
+                "rule_ids": bad_rule_ids,
+            }
+        )
 
 
 def test_step_result_records_the_execution_outcome() -> None:

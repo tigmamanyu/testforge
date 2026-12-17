@@ -259,11 +259,17 @@ class TestCase(_Model):
     expected: Annotated[list[NonEmptyStr], Field(min_length=1)]
     data: dict[str, Any] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
+    rule_ids: list[str] = Field(default_factory=list)
 
     @field_validator("tags")
     @classmethod
     def _clean_tags(cls, tags: list[str]) -> list[str]:
         return _dedupe([tag.strip() for tag in tags])
+
+    @field_validator("rule_ids")
+    @classmethod
+    def _clean_rule_ids(cls, ids: list[str]) -> list[str]:
+        return _dedupe([value.strip() for value in ids])
 
 
 class Step(_Model):
