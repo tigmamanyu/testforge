@@ -16,8 +16,9 @@ drives the browser, so the CLI stays a thin orchestration layer.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 from pydantic import ValidationError
@@ -30,7 +31,17 @@ from webtest_agent.audit.agentest_runner import (
     audit_headline,
     run_audit,
 )
+from webtest_agent.clarify import (
+    Answer,
+    Clarifier,
+    ClarifyError,
+    build_question_model,
+    collect_answers,
+    find_gaps,
+)
 from webtest_agent.config import ConfigError, Settings, get_settings
+from webtest_agent.context import DEFAULT_CONTEXT_DIR, ContextError, load_app_context
+from webtest_agent.context_story import ContextStory, make_context_story, to_story
 from webtest_agent.generator import (
     DEFAULT_MAX_CASES,
     GenerationError,
@@ -42,6 +53,7 @@ from webtest_agent.harness.runner import HarnessConfigError, run_cases
 from webtest_agent.models import Story, TestCase, format_validation_error
 from webtest_agent.reporting import ReportError
 from webtest_agent.reporting.approval_prompt import ConsoleApprover
+from webtest_agent.reporting.clarify_prompt import ConsoleClarifier
 from webtest_agent.reporting.console import RunConsole, print_summary
 from webtest_agent.reporting.human_prompt import ConsoleHumanActionPrompt
 from webtest_agent.reporting.json_report import load_json_report, write_json_report
@@ -68,7 +80,6 @@ app = typer.Typer(
 
 DEFAULT_RUNS_DIR = Path("runs")
 
-SpecArg = Annotated[Path, typer.Argument(help="Path to a story spec file (YAML).", exists=True)]
 RunDirArg = Annotated[Path, typer.Argument(help="Run folder produced by `run`.", exists=True)]
 
 
@@ -96,6 +107,60 @@ def _print_audit(console: Console, summary: dict[str, object], *, limit: int = 2
 def _default_cases_path(spec: Path) -> Path:
     """Return the approved-cases file written by ``generate``."""
     return spec.with_name(f"{spec.stem}.cases.json")
+
+
+def _default_context_cases_path(story_id: str) -> Path:
+    """Return the default approved-cases file for a context-mode story."""
+    return Path("specs") / f"{story_id}.cases.json"
+
+
+@dataclass(frozen=True, slots=True)
+class StoryInput:
+    """The single story source supplied to ``generate``."""
+
+    kind: Literal["spec", "story"]
+    spec_path: Path | None = None
+    story_text: str | None = None
+
+
+_STORY_INPUTS = "a spec file (SPEC), --story TEXT, or --story-file PATH"
+
+
+def _resolve_story_input(
+    spec: Path | None, story: str | None, story_file: Path | None
+) -> StoryInput:
+    """Validate that exactly one story source was supplied and load its text."""
+    supplied = [
+        name
+        for name, value in (
+            ("SPEC", spec),
+            ("--story", story),
+            ("--story-file", story_file),
+        )
+        if value is not None
+    ]
+    if not supplied:
+        raise CliError(f"Provide exactly one story input: {_STORY_INPUTS}.")
+    if len(supplied) > 1:
+        raise CliError(
+            f"Provide exactly one story input: {_STORY_INPUTS}; "
+            f"got {', '.join(supplied)}."
+        )
+
+    if spec is not None:
+        return StoryInput(kind="spec", spec_path=spec, story_text=None)
+
+    if story is not None:
+        return StoryInput(kind="story", story_text=story)
+
+    assert story_file is not None
+    try:
+        text = story_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise CliError(f"could not read story file {story_file}: {error}") from error
+    if not text.strip():
+        raise CliError(f"{story_file}: story text is empty")
+    return StoryInput(kind="story", story_text=text)
 
 
 def _normalise_approvals(values: list[str] | None) -> tuple[str, ...]:
@@ -138,6 +203,62 @@ def _generate_and_review(
         redactor=redactor,
     )
     cases = generator.generate(story)
+    console.print(f"Generated [bold]{len(cases)}[/bold] case(s).")
+    return review_cases(
+        cases,
+        prompter=RichPrompter(console=console, redactor=redactor),
+        auto_approve=approve_all,
+        redactor=redactor,
+    )
+
+
+def _generate_context_and_review(
+    story: ContextStory,
+    *,
+    settings: Settings,
+    redactor: SecretRedactor,
+    max_cases: int,
+    approve_all: bool,
+    no_clarify: bool,
+    console: Console,
+    clarifier: Clarifier | None = None,
+) -> ReviewResult:
+    """Ask clarifying questions, generate cases from context and review them."""
+    model_name = settings.gemini_model or "the configured model"
+    console.print(
+        f"Generating test cases for [bold]{escape(story.id)}[/bold] with "
+        f"[bold]{escape(model_name)}[/bold]..."
+    )
+
+    answers: tuple[Answer, ...] = ()
+    if not no_clarify:
+        question_model = build_question_model(settings)
+        questions = find_gaps(
+            story.context,
+            story,
+            model=question_model,
+            redactor=redactor,
+        )
+        active_clarifier = clarifier or ConsoleClarifier(
+            console=console, redactor=redactor
+        )
+        if questions:
+            if active_clarifier.interactive:
+                answers = collect_answers(questions, active_clarifier)
+            else:
+                for question in questions:
+                    console.print(
+                        "[yellow]Not asking (no interactive terminal): "
+                        f"{escape(question.question)}[/yellow]"
+                    )
+                answers = ()
+
+    generator = TestCaseGenerator(
+        settings=settings,
+        config=GeneratorConfig(max_cases=max_cases),
+        redactor=redactor,
+    )
+    cases = generator.generate_from_context(story, answers=answers)
     console.print(f"Generated [bold]{len(cases)}[/bold] case(s).")
     return review_cases(
         cases,
@@ -210,13 +331,59 @@ def _load_cases(path: Path) -> list[TestCase]:
 
 @app.command()
 def generate(
-    spec: SpecArg,
+    spec: Annotated[
+        Path | None,
+        typer.Argument(
+            help="Path to a story spec file (YAML).",
+            exists=True,
+        ),
+    ] = None,
+    story: Annotated[
+        str | None,
+        typer.Option(
+            "--story",
+            help="Plain-English user story (uses the application context).",
+        ),
+    ] = None,
+    story_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--story-file",
+            exists=True,
+            dir_okay=False,
+            help="File containing the plain-English user story.",
+        ),
+    ] = None,
+    context_dir: Annotated[
+        Path,
+        typer.Option(
+            "--context",
+            help="Application-context directory (default: docs/app-context).",
+        ),
+    ] = DEFAULT_CONTEXT_DIR,
+    story_id: Annotated[
+        str | None,
+        typer.Option(
+            "--story-id",
+            help="Id for the story (default: derived from the text).",
+        ),
+    ] = None,
+    no_clarify: Annotated[
+        bool,
+        typer.Option(
+            "--no-clarify/--clarify",
+            help="Skip the gap-analysis questions before generating (context mode).",
+        ),
+    ] = False,
     output: Annotated[
         Path | None,
         typer.Option(
             "--output",
             "-o",
-            help="Where to write the approved cases (default: next to the spec).",
+            help=(
+                "Where to write the approved cases (default: next to the spec, "
+                "or specs/<story-id>.cases.json in context mode)."
+            ),
         ),
     ] = None,
     approve_all: Annotated[
@@ -244,22 +411,62 @@ def generate(
         ),
     ] = False,
 ) -> None:
-    """Generate test cases from a story spec and review them before execution."""
+    """Generate test cases from a YAML spec or plain-English story and review them.
+
+    Context mode uses --story or --story-file with the application context at
+    --context (default: docs/app-context).
+    """
     console = Console()
     redactor = SecretRedactor()
+    context_story: ContextStory | None = None
+    spec_path: Path | None = None
+    story_model: Story | None = None
     try:
         settings = get_settings()
         redactor = SecretRedactor.from_settings(settings)
-        story = load_spec(spec, known_placeholders=redactor.placeholder_names)
-        result = _generate_and_review(
-            story,
-            settings=settings,
-            redactor=redactor,
-            max_cases=max_cases,
-            approve_all=approve_all,
-            console=console,
-        )
-    except (ConfigError, SpecError, GenerationError, ReviewError, CliError) as error:
+        source = _resolve_story_input(spec, story, story_file)
+        if source.kind == "spec":
+            if source.spec_path is None:
+                raise CliError("missing spec path")
+            spec_path = source.spec_path
+            story_model = load_spec(
+                spec_path, known_placeholders=redactor.placeholder_names
+            )
+            result = _generate_and_review(
+                story_model,
+                settings=settings,
+                redactor=redactor,
+                max_cases=max_cases,
+                approve_all=approve_all,
+                console=console,
+            )
+        else:
+            app_context = load_app_context(
+                context_dir, known_placeholders=redactor.placeholder_names
+            )
+            context_story = make_context_story(
+                app_context,
+                source.story_text or "",
+                story_id=story_id,
+            )
+            result = _generate_context_and_review(
+                context_story,
+                settings=settings,
+                redactor=redactor,
+                max_cases=max_cases,
+                approve_all=approve_all,
+                no_clarify=no_clarify,
+                console=console,
+            )
+    except (
+        ConfigError,
+        SpecError,
+        GenerationError,
+        ReviewError,
+        CliError,
+        ContextError,
+        ClarifyError,
+    ) as error:
         _print_error(console, error)
         raise typer.Exit(code=1) from error
 
@@ -271,16 +478,23 @@ def generate(
         console.print("[yellow]Dry run: no file written.[/yellow]")
         return
 
-    target = output or _default_cases_path(spec)
     try:
+        if context_story is not None:
+            target = output or _default_context_cases_path(context_story.id)
+            story_for_review = to_story(context_story, result.approved)
+        else:
+            if spec_path is None or story_model is None:
+                raise CliError("missing spec story")
+            target = output or _default_cases_path(spec_path)
+            story_for_review = story_model
         written = write_review(
             result,
             target,
-            story=story,
+            story=story_for_review,
             model=settings.gemini_model,
             redactor=redactor,
         )
-    except ReviewError as error:
+    except (ReviewError, ContextError, CliError) as error:
         _print_error(console, error)
         raise typer.Exit(code=1) from error
     console.print(f"Approved cases written to [bold]{escape(str(written))}[/bold].")
@@ -288,7 +502,50 @@ def generate(
 
 @app.command()
 def run(
-    spec: SpecArg,
+    spec: Annotated[
+        Path | None,
+        typer.Argument(
+            help="Path to a story spec file (YAML).",
+            exists=True,
+        ),
+    ] = None,
+    story: Annotated[
+        str | None,
+        typer.Option(
+            "--story",
+            help="Plain-English user story (uses the application context).",
+        ),
+    ] = None,
+    story_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--story-file",
+            exists=True,
+            dir_okay=False,
+            help="File containing the plain-English user story.",
+        ),
+    ] = None,
+    context_dir: Annotated[
+        Path,
+        typer.Option(
+            "--context",
+            help="Application-context directory (default: docs/app-context).",
+        ),
+    ] = DEFAULT_CONTEXT_DIR,
+    story_id: Annotated[
+        str | None,
+        typer.Option(
+            "--story-id",
+            help="Id for the story (default: derived from the text).",
+        ),
+    ] = None,
+    no_clarify: Annotated[
+        bool,
+        typer.Option(
+            "--no-clarify/--clarify",
+            help="Skip the gap-analysis questions before generating (context mode).",
+        ),
+    ] = False,
     cases: Annotated[
         Path | None,
         typer.Option(
@@ -374,7 +631,11 @@ def run(
         ),
     ] = False,
 ) -> None:
-    """Execute approved test cases against the target application."""
+    """Execute approved test cases against the target application.
+
+    Context mode uses --story or --story-file with the application context at
+    --context (default: docs/app-context), mirroring ``generate``.
+    """
     console = Console()
     redactor = SecretRedactor()
     try:
@@ -382,44 +643,107 @@ def run(
         redactor = SecretRedactor.from_settings(settings)
         settings.require_google_api_key()
         settings.require_gemini_model()
-        story = load_spec(spec, known_placeholders=redactor.placeholder_names)
-        cases_path = cases or _default_cases_path(spec)
-        if regenerate and not generate_missing:
-            raise CliError("--regenerate cannot be combined with --no-generate.")
+        source = _resolve_story_input(spec, story, story_file)
+        context_story: ContextStory | None = None
+        story_model: Story | None = None
 
-        if regenerate or not cases_path.exists():
-            if not generate_missing:
-                raise CliError(
-                    f"No approved cases found at {cases_path}. Run "
-                    f"`webtest-agent generate {spec}` or pass --cases."
+        if source.kind == "spec":
+            if source.spec_path is None:
+                raise CliError("missing spec path")
+            spec_path = source.spec_path
+            story_model = load_spec(
+                spec_path, known_placeholders=redactor.placeholder_names
+            )
+            cases_path = cases or _default_cases_path(spec_path)
+            if regenerate and not generate_missing:
+                raise CliError("--regenerate cannot be combined with --no-generate.")
+
+            if regenerate or not cases_path.exists():
+                if not generate_missing:
+                    raise CliError(
+                        f"No approved cases found at {cases_path}. Run "
+                        f"`webtest-agent generate {spec_path}` or pass --cases."
+                    )
+                console.print(
+                    f"No approved cases at [bold]{escape(str(cases_path))}[/bold]; "
+                    "generating and reviewing them now."
                 )
-            console.print(
-                f"No approved cases at [bold]{escape(str(cases_path))}[/bold]; "
-                "generating and reviewing them now."
+                review_result = _generate_and_review(
+                    story_model,
+                    settings=settings,
+                    redactor=redactor,
+                    max_cases=max_cases,
+                    approve_all=approve_all,
+                    console=console,
+                )
+                _print_review_counts(console, review_result)
+                if not review_result.approved:
+                    raise CliError("No cases were approved; nothing to run.")
+                written = write_review(
+                    review_result,
+                    cases_path,
+                    story=story_model,
+                    model=settings.gemini_model,
+                    redactor=redactor,
+                )
+                console.print(
+                    f"Approved cases written to [bold]{escape(str(written))}[/bold]."
+                )
+        else:
+            app_context = load_app_context(
+                context_dir, known_placeholders=redactor.placeholder_names
             )
-            review_result = _generate_and_review(
-                story,
-                settings=settings,
-                redactor=redactor,
-                max_cases=max_cases,
-                approve_all=approve_all,
-                console=console,
+            context_story = make_context_story(
+                app_context,
+                source.story_text or "",
+                story_id=story_id,
             )
-            _print_review_counts(console, review_result)
-            if not review_result.approved:
-                raise CliError("No cases were approved; nothing to run.")
-            written = write_review(
-                review_result,
-                cases_path,
-                story=story,
-                model=settings.gemini_model,
-                redactor=redactor,
-            )
-            console.print(
-                f"Approved cases written to [bold]{escape(str(written))}[/bold]."
-            )
+            cases_path = cases or _default_context_cases_path(context_story.id)
+            if regenerate and not generate_missing:
+                raise CliError("--regenerate cannot be combined with --no-generate.")
+
+            if regenerate or not cases_path.exists():
+                if not generate_missing:
+                    raise CliError(
+                        f"No approved cases found at {cases_path}. Run "
+                        "`webtest-agent generate` or pass --cases."
+                    )
+                console.print(
+                    f"No approved cases at [bold]{escape(str(cases_path))}[/bold]; "
+                    "generating and reviewing them now."
+                )
+                review_result = _generate_context_and_review(
+                    context_story,
+                    settings=settings,
+                    redactor=redactor,
+                    max_cases=max_cases,
+                    approve_all=approve_all,
+                    no_clarify=no_clarify,
+                    console=console,
+                )
+                _print_review_counts(console, review_result)
+                if not review_result.approved:
+                    raise CliError("No cases were approved; nothing to run.")
+                written = write_review(
+                    review_result,
+                    cases_path,
+                    story=to_story(context_story, review_result.approved),
+                    model=settings.gemini_model,
+                    redactor=redactor,
+                )
+                console.print(
+                    f"Approved cases written to [bold]{escape(str(written))}[/bold]."
+                )
 
         approved = _load_cases(cases_path)
+        if context_story is not None:
+            story_model = to_story(context_story, approved)
+            settings = settings.model_copy(
+                update={"allowed_hosts": list(context_story.context.allowed_hosts)}
+            )
+        if story_model is None:
+            raise CliError("missing story")
+        story = story_model
         preapproved = _normalise_approvals(approve)
         artifacts = RunArtifacts.create(runs_dir, run_id=run_id, redactor=redactor)
         run_console = RunConsole(console=console, redactor=redactor, use_live=live)
@@ -483,6 +807,8 @@ def run(
         GenerationError,
         ReviewError,
         CliError,
+        ContextError,
+        ClarifyError,
         HarnessConfigError,
         ArtifactError,
         ReportError,

@@ -31,7 +31,10 @@ from pydantic import BaseModel, Field, ValidationError
 
 from webtest_agent.agent.llm import build_chat_model
 from webtest_agent.agent.prompts import format_test_data
+from webtest_agent.clarify import Answer, format_answers
 from webtest_agent.config import ConfigError, Settings
+from webtest_agent.context import AppContext
+from webtest_agent.context_story import ContextStory
 from webtest_agent.models import Expectation, Story, TestCase, format_validation_error
 from webtest_agent.safety.redact import SecretRedactor
 
@@ -112,6 +115,52 @@ class GeneratedCases(BaseModel):
     )
 
 
+class GeneratedContextCase(BaseModel):
+    """The model-facing shape of one context-mode test case.
+
+    Same required, no-defaults shape as :class:`GeneratedCase`: ``rule_ids``
+    cites rules from ``features.md`` and may be empty only when the
+    expectations come straight from the user story.
+    """
+
+    title: str = Field(description="Short, specific test-case title.")
+    goal: str = Field(description="What this case proves, in one or two sentences.")
+    category: CaseCategory = Field(
+        description=(
+            "positive for a happy path, negative for an expected rejection, "
+            "boundary for empty/min/max/edge input."
+        )
+    )
+    rule_ids: list[str] = Field(
+        description=(
+            "Rule ids from features.md (for example VENDOR-ADD-4) that justify "
+            "this case's expected outcomes; use an empty list only when the "
+            "expectations come directly from the user story."
+        )
+    )
+    preconditions: list[str] = Field(
+        description="State required before the test; use an empty list for none."
+    )
+    expected: list[str] = Field(
+        description=(
+            "Observable outcomes the test must verify. Each one must be checkable "
+            "by a browser assertion, not by opinion."
+        )
+    )
+    data: list[GeneratedDataEntry] = Field(
+        description="Key/value test data for this case; use an empty list for none."
+    )
+    tags: list[str] = Field(description="Short tags; use an empty list for none.")
+
+
+class GeneratedContextCases(BaseModel):
+    """The top-level structured-output schema for context-mode generation."""
+
+    cases: list[GeneratedContextCase] = Field(
+        description="The complete set of test cases for the story."
+    )
+
+
 class StructuredCaseModel(Protocol):
     """The slice of a structured-output runnable the generator needs."""
 
@@ -144,6 +193,44 @@ described in the story. For credentials and other secrets, use the \
 placeholders exactly as shown ({{NAME}}, for example {{TEST_USERNAME}}, \
 {{TEST_PASSWORD}}, {{ADMIN_PASSWORD}}); never invent a credential, email \
 address or personal detail.
+- `preconditions` should be short and actionable, or an empty list.
+- Keep the total number of cases within the requested maximum.
+"""
+
+
+CONTEXT_GENERATION_SYSTEM_PROMPT: Final = """\
+You are a senior QA engineer proposing browser test cases from a plain-English \
+user story plus application documents (APP CONTEXT, FEATURES, KNOWN BUGS and \
+TEST DATA).
+
+AUTHORITY
+- Follow the hard constraints in APP CONTEXT first (for example, never trigger \
+a real payment). Next comes the USER STORY, then the rules in FEATURES, then \
+KNOWN BUGS, skills and memory.
+- Expectations come from the story or the documents, never from assuming what \
+the app currently does.
+- Never propose tests for anything KNOWN BUGS / DO NOT TEST says not to test or \
+not to touch; do not duplicate a known bug as a new expectation.
+
+RULES
+- Each case lists in `rule_ids` the exact rule IDs from FEATURES it relies on; \
+never invent a rule ID. Copy each rule ID exactly as shown. An empty list is \
+allowed only for expectations taken directly from the user story.
+- Include at least one positive (happy-path) case, at least one negative case \
+(an expected rejection or error path) and at least one boundary case (empty, \
+missing, minimum, maximum or otherwise edge input), including negative and \
+boundary cases the documents imply.
+- One case should prove one coherent user-visible behaviour. Do not combine \
+unrelated checks into a single case.
+- `expected` outcomes must be observable in the page: a URL, visible text, an \
+element's presence/absence, a count, an error message or focus. Do not write \
+outcomes such as "the app works" or "the user is happy".
+- Respect the hard constraints in APP CONTEXT (for example, never trigger a \
+real payment); do not invent credentials or personal data.
+- Use `{{NAME}}` placeholders from TEST DATA exactly as shown; never type or \
+invent a secret.
+- Do not prescribe CSS selectors or implementation details; the browser agent \
+discovers the page itself.
 - `preconditions` should be short and actionable, or an empty list.
 - Keep the total number of cases within the requested maximum.
 """
@@ -281,6 +368,61 @@ def build_generation_prompt(
     return redactor.redact(text) if redactor is not None else text
 
 
+def build_context_generation_prompt(
+    context: AppContext,
+    story: ContextStory,
+    *,
+    config: GeneratorConfig | None = None,
+    redactor: SecretRedactor | None = None,
+    answers: Sequence[Answer] = (),
+) -> str:
+    """Render the context-mode brief sent to Gemini.
+
+    Module 1 sends the whole bounded ``features.md``; selective section
+    loading is Module 2's job. Secrets stay placeholders and the finished
+    text is redacted as a second line of defence.
+    """
+    cfg = config or GeneratorConfig()
+    feature_blocks = [
+        f"## {feature.title}\n{feature.body}" for feature in context.features
+    ]
+    lines = [
+        "APP CONTEXT (app.md):",
+        context.app_md.strip(),
+        "",
+        "FEATURES (features.md):",
+        "\n\n".join(feature_blocks),
+    ]
+    known_bugs = (context.known_bugs or "").strip()
+    if known_bugs:
+        lines.extend(["", "KNOWN BUGS (known-bugs.md):", known_bugs])
+    lines.extend(["", f"USER STORY ({story.id}):", story.text])
+    if answers:
+        lines.extend(["", "TESTER ANSWERS (clarifications):", format_answers(answers)])
+    lines.extend(
+        [
+            "",
+            "TEST DATA AVAILABLE (placeholders are substituted by the browser tools):",
+            format_test_data(context.test_data, redactor=redactor),
+            "",
+            "REQUEST",
+            f"Generate between 1 and {cfg.max_cases} test cases. Aim for about "
+            f"{cfg.target_cases} cases; fewer is fine for a small story.",
+        ]
+    )
+    requirements: list[str] = []
+    if cfg.require_negative:
+        requirements.append("Include at least one case with category `negative`.")
+    if cfg.require_boundary:
+        requirements.append(
+            "Include at least one case with category `boundary` (empty, missing, "
+            "minimum, maximum or otherwise edge input)."
+        )
+    lines.extend(f"- {requirement}" for requirement in requirements)
+    text = "\n".join(lines)
+    return redactor.redact(text) if redactor is not None else text
+
+
 def slugify(value: str, *, limit: int = _MAX_SLUG_CHARS) -> str:
     """Turn a title into a short, id-safe slug."""
     slug = _SLUG.sub("-", value.strip().lower()).strip("-")
@@ -375,6 +517,60 @@ class TestCaseGenerator:
             f"{last_error}"
         )
 
+    def generate_from_context(
+        self,
+        story: ContextStory,
+        *,
+        answers: Sequence[Answer] = (),
+    ) -> list[TestCase]:
+        """Return validated test cases for a plain-English story + app context.
+
+        Uses the same attempt/repair loop as :meth:`generate`; unknown rule
+        IDs and quality-gate failures trigger a repair retry.
+        """
+        prompt = build_context_generation_prompt(
+            story.context,
+            story,
+            config=self.config,
+            redactor=self.redactor,
+            answers=answers,
+        )
+        feedback = ""
+        last_error: GenerationError | None = None
+
+        for _ in range(1, self.config.max_attempts + 1):
+            message = prompt
+            if feedback:
+                message = (
+                    f"{prompt}\n\n"
+                    "REPAIR REQUIRED\n"
+                    f"The previous response was rejected:\n{feedback}\n"
+                    "Return the complete corrected set of cases."
+                )
+            try:
+                raw = self.model.invoke(
+                    [
+                        SystemMessage(content=CONTEXT_GENERATION_SYSTEM_PROMPT),
+                        HumanMessage(content=message),
+                    ]
+                )
+            except Exception as error:  # provider outage / auth / quota
+                detail = self.redactor.redact(_provider_error_message(error))
+                raise GenerationError(detail, provider_error=True) from error
+
+            try:
+                generated = _coerce_context_generated(raw)
+                return self._to_context_cases(story, generated)
+            except GenerationError as error:
+                last_error = error
+                feedback = str(error)
+
+        attempts = self.config.max_attempts
+        raise GenerationError(
+            f"Gemini did not produce valid test cases after {attempts} attempt(s): "
+            f"{last_error}"
+        )
+
     def _to_cases(self, story: Story, generated: GeneratedCases) -> list[TestCase]:
         """Validate the model output and map it onto :class:`TestCase`."""
         items = list(generated.cases)[: self.config.max_cases]
@@ -446,26 +642,96 @@ class TestCaseGenerator:
             )
         return cases
 
+    def _to_context_cases(
+        self, story: ContextStory, generated: GeneratedContextCases
+    ) -> list[TestCase]:
+        """Validate context-mode model output and map it onto :class:`TestCase`."""
+        items = list(generated.cases)[: self.config.max_cases]
+        if not items:
+            raise GenerationError(
+                "the model returned no cases (it may have been blocked by a safety "
+                "filter or hit the output token limit)."
+            )
+
+        valid_rule_ids = set(story.context.rules)
+        categories: Counter[str] = Counter()
+        cases: list[TestCase] = []
+
+        for index, item in enumerate(items, start=1):
+            safe_title = self.redactor.redact(item.title)
+            rule_ids = _clean_rule_ids(item.rule_ids)
+            unknown = [rule_id for rule_id in rule_ids if rule_id not in valid_rule_ids]
+            if unknown:
+                raise GenerationError(
+                    f"case {index} ({safe_title!r}) cites unknown rule id(s): "
+                    f"{', '.join(unknown)}. Use only: "
+                    f"{', '.join(sorted(valid_rule_ids))}."
+                )
+            try:
+                case = TestCase(
+                    id=make_case_id(index, safe_title),
+                    title=safe_title,
+                    goal=self.redactor.redact(item.goal),
+                    preconditions=[
+                        self.redactor.redact(text) for text in item.preconditions
+                    ],
+                    expected=[self.redactor.redact(text) for text in item.expected],
+                    data=self._merge_test_data(story.context.test_data, item.data),
+                    tags=[
+                        self.redactor.redact(tag)
+                        for tag in [item.category, *item.tags]
+                    ],
+                    rule_ids=rule_ids,
+                )
+            except ValidationError as error:
+                raise GenerationError(
+                    f"case {index} ({safe_title!r}) is invalid:\n"
+                    f"{format_validation_error(error)}"
+                ) from error
+
+            cases.append(case)
+            categories[item.category] += 1
+
+        if self.config.require_negative and categories["negative"] == 0:
+            raise GenerationError(
+                "the generated cases contain no negative case. Add a case that "
+                "tests an expected rejection or error path."
+            )
+        if self.config.require_boundary and categories["boundary"] == 0:
+            raise GenerationError(
+                "the generated cases contain no boundary case. Add a case that "
+                "tests empty, missing, minimum, maximum or otherwise edge input."
+            )
+        return cases
+
     def _merge_data(
         self, story: Story, entries: Sequence[GeneratedDataEntry]
     ) -> dict[str, Any]:
-        """Merge the story's test data with the model's case-specific values.
+        """Merge the story's test data with the model's case-specific values."""
+        return self._merge_test_data(story.test_data, entries)
 
-        A placeholder in the story data wins over a model value that contains
+    def _merge_test_data(
+        self,
+        base: Mapping[str, Any],
+        entries: Sequence[GeneratedDataEntry],
+    ) -> dict[str, Any]:
+        """Merge base test data with the model's case-specific values.
+
+        A placeholder in the base data wins over a model value that contains
         no placeholder: the model is not allowed to replace
-        ``{{TEST_PASSWORD}}`` with an invented credential. Non-secret story
+        ``{{TEST_PASSWORD}}`` with an invented credential. Non-secret base
         values remain defaults that a case may override.
         """
-        data: dict[str, Any] = dict(story.test_data)
+        data: dict[str, Any] = dict(base)
         for entry in entries:
             key = entry.key.strip()
             if not key:
                 continue
             value = entry.value
-            story_value = story.test_data.get(key)
+            base_value = base.get(key)
             if (
-                isinstance(story_value, str)
-                and "{{" in story_value
+                isinstance(base_value, str)
+                and "{{" in base_value
                 and isinstance(value, str)
                 and "{{" not in value
             ):
@@ -484,6 +750,11 @@ def _clean_covers(values: Sequence[str]) -> list[str]:
             seen.add(candidate)
             result.append(candidate)
     return result
+
+
+def _clean_rule_ids(values: Sequence[str]) -> list[str]:
+    """Strip, drop blanks and de-duplicate rule ids while preserving order."""
+    return _clean_covers(values)
 
 
 def _coerce_generated(raw: Any) -> GeneratedCases:
@@ -510,6 +781,37 @@ def _coerce_generated(raw: Any) -> GeneratedCases:
             ) from error
     try:
         return GeneratedCases.model_validate(raw)
+    except (ValidationError, TypeError) as error:
+        raise GenerationError(
+            "the model returned an unexpected object instead of the case schema "
+            f"({type(raw).__name__})."
+        ) from error
+
+
+def _coerce_context_generated(raw: Any) -> GeneratedContextCases:
+    """Accept the common shapes a structured-output runnable may return."""
+    if raw is None:
+        raise GenerationError(
+            "the model returned no structured output (it may have been blocked by "
+            "a safety filter or hit the output token limit)."
+        )
+    if isinstance(raw, GeneratedContextCases):
+        return raw
+    if isinstance(raw, Mapping):
+        try:
+            return GeneratedContextCases.model_validate(raw)
+        except (ValidationError, TypeError) as error:
+            detail = (
+                format_validation_error(error)
+                if isinstance(error, ValidationError)
+                else str(error)
+            )
+            raise GenerationError(
+                "the model's structured output did not match the expected schema:\n"
+                f"{detail}"
+            ) from error
+    try:
+        return GeneratedContextCases.model_validate(raw)
     except (ValidationError, TypeError) as error:
         raise GenerationError(
             "the model returned an unexpected object instead of the case schema "

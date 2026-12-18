@@ -227,6 +227,87 @@ with the YAML path and tells you to add `SECRET_ADMIN_PASSWROD` to `.env`.
 
 ---
 
+## 3b. Describe your application instead of writing a YAML spec
+
+Instead of writing a YAML spec per story, you can describe the application once
+under `docs/app-context/` and then give plain-English stories. The shipped
+directory contains editable Acme Store templates.
+
+| File | Who writes it | What goes there |
+|---|---|---|
+| `app.md` | You / the app owner | What the app is, user roles, base URL and start page, page structure, test accounts **by name**, and hard constraints (for example, never trigger a real payment). |
+| `features.md` | You / product / QA | One `## Feature` section per feature, with an optional `Tags:` line, flows with steps, expected outcomes, edge cases, and rules. |
+| `known-bugs.md` | You / QA | Optional: known bugs, flaky areas, and a "do not test" list. `known-issues.md` is accepted as a fallback name. |
+| `config.yaml` | You / QA | `base_url`, optional `start_path`, optional `allowed_hosts`, and `test_accounts`. |
+
+### Rule IDs in `features.md`
+
+Write each rule as a list item with a stable, unique uppercase ID:
+
+```markdown
+## Vendor adds a product
+Tags: vendor, products
+
+- VENDOR-ADD-4: Clicking "Add Product" opens `/vendor/products/new`.
+- VENDOR-ADD-2: A product with an empty name is rejected with a validation message.
+```
+
+Rules inside a `##` section are sent to the generator as written. A rule-like
+line without the `- ID: text` shape (for example a lowercase ID or a missing
+separator) is rejected with the file and line number, as are duplicate IDs.
+Every generated case cites the rule IDs that justify its expectations.
+
+### `config.yaml` and test accounts
+
+```yaml
+base_url: "http://localhost:5173"     # or "${BASE_URL}" from .env
+start_path: "/login"
+allowed_hosts: ["localhost"]
+test_accounts:
+  vendor:
+    username: "{{VENDOR_USERNAME}}"
+    password: "{{VENDOR_PASSWORD}}"
+  admin:
+    username: "{{ADMIN_USERNAME}}"
+    password: "{{ADMIN_PASSWORD}}"
+```
+
+`test_accounts` values **must** be `{{NAME}}` placeholders, never plain
+passwords. Each placeholder is resolved from `.env` as `SECRET_<NAME>` (for
+example `SECRET_VENDOR_PASSWORD` → `{{VENDOR_PASSWORD}}`) or from the built-in
+`TEST_USERNAME` / `TEST_PASSWORD`. Every `{{...}}` in any context file is
+validated against the configured secrets before the CLI runs, and unknown
+placeholders fail with the file name.
+
+### Generate and run from a plain-English story
+
+```bash
+webtest-agent generate --story "A vendor should not be able to create a product without filling required fields."
+webtest-agent generate --story-file story.txt --context docs/app-context
+webtest-agent generate --story "..." --story-id vendor-required-fields
+webtest-agent run --story "A vendor should not be able to create a product without filling required fields."
+```
+
+- `--story "..."` supplies the plain-English story; `--story-file PATH` reads it from a UTF-8 file.
+- `--context DIR` selects the application-context directory (default `docs/app-context`).
+- `--story-id ID` overrides the derived id (`story-<slug>` from the story text).
+- `--output PATH` / `--cases PATH` override the approved-cases file; otherwise context mode uses `specs/<story-id>.cases.json` (the same review and approval flow as §5).
+- `--no-clarify` skips the clarifying-question call.
+
+**Clarifying questions.** Before generating cases, one short model call looks for
+real gaps between the story and the documents (at most three questions). When
+the terminal is interactive the CLI asks them in **one** short round and adds
+the answers to the generation prompt. When the terminal is non-interactive the
+questions are not asked: each is printed as a warning and generation proceeds
+with the documents as written. `--no-clarify` skips the gap-analysis call
+entirely.
+
+YAML specs still work exactly as described in §3–§6. Context mode never changes
+them, and YAML-only features such as `network_watch` and `human_actions` remain
+available only in YAML specs.
+
+---
+
 ## 4. Configure the target and test credentials
 
 Create a local `.env` from the template:

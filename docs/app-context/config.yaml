@@ -1,0 +1,23 @@
+# Application-context configuration for the example Acme Store app.
+#
+# base_url can be a literal, or an environment reference such as "${BASE_URL}"
+# expanded from .env / the process environment:
+# base_url: "${BASE_URL}"
+base_url: "http://localhost:5173"
+
+# Optional first page to open; site-relative path or absolute http(s) URL.
+start_path: "/login"
+
+# Optional safety allowlist; defaults to the base_url host when omitted.
+allowed_hosts: ["localhost"]
+
+# Test account values must be {{NAME}} placeholders, never plain passwords.
+# Each placeholder is backed by SECRET_<NAME> in .env (for example
+# SECRET_VENDOR_PASSWORD for {{VENDOR_PASSWORD}}).
+test_accounts:
+  vendor:
+    username: "{{VENDOR_USERNAME}}"
+    password: "{{VENDOR_PASSWORD}}"
+  admin:
+    username: "{{ADMIN_USERNAME}}"
+    password: "{{ADMIN_PASSWORD}}"
