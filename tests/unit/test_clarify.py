@@ -28,9 +28,11 @@ from webtest_agent.clarify import (
     find_gaps,
     format_answers,
 )
-from webtest_agent.context import AppContext, load_app_context
+from webtest_agent.context import AppContext, load_app_context, parse_features
 from webtest_agent.context_story import ContextStory, make_context_story
 from webtest_agent.safety.redact import SecretRedactor
+from webtest_agent.selection import MemoryNote, select_for_story
+from webtest_agent.skill_set import Skill
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_CONTEXT = REPO_ROOT / "tests" / "fixtures" / "app-context"
@@ -246,6 +248,116 @@ def test_build_clarify_prompt_omits_known_bugs_when_absent(
 
     assert "KNOWN BUGS" not in prompt
     assert STORY_TEXT in prompt
+
+
+def test_build_clarify_prompt_sends_only_matching_features_and_skills(
+    app_context: AppContext,
+) -> None:
+    synthetic = parse_features(
+        "## Checkout summary\n"
+        "Tags: checkout, payments\n"
+        "\n"
+        "Checkout and payments prose.\n"
+        "\n"
+        "- CHECKOUT-1: Payment summary shows the total.\n"
+    )
+    focused = replace(app_context, features=(*synthetic, *app_context.features))
+    story = make_context_story(focused, STORY_TEXT)
+
+    prompt = build_clarify_prompt(focused, story)
+
+    assert "APP CONTEXT" in prompt
+    assert "KNOWN BUGS" in prompt
+    assert "USER STORY" in prompt
+    assert STORY_TEXT in prompt
+    assert "## Vendor adds a product" in prompt
+    assert "## Admin reviews vendors" in prompt
+    assert "VENDOR-ADD-1" in prompt
+    assert "ADMIN-VENDOR-3" in prompt
+    assert "Checkout summary" not in prompt
+    assert "CHECKOUT-1" not in prompt
+    assert (
+        "SKILLS (built-in guidance; lower authority than APP CONTEXT, "
+        "FEATURES and USER STORY):"
+    ) in prompt
+    assert "## browser-interactions" in prompt
+    assert "Forms and validation" in prompt
+
+
+def test_build_clarify_prompt_renders_memory_only_when_present(
+    app_context: AppContext, story: ContextStory
+) -> None:
+    note = MemoryNote(
+        feature="Vendor adds a product",
+        text="Confirmed edge case: empty SKU blocks submission.",
+    )
+    base = select_for_story(app_context, story.text)
+    selection = replace(base, memory=(note,))
+    empty_selection = replace(base, memory=())
+
+    prompt = build_clarify_prompt(app_context, story, selection=selection)
+    prompt_without_memory = build_clarify_prompt(
+        app_context, story, selection=empty_selection
+    )
+
+    assert (
+        "MEMORY (related notes; lower authority than the story and "
+        "application documents):"
+    ) in prompt
+    assert (
+        "- Vendor adds a product: Confirmed edge case: empty SKU blocks submission."
+    ) in prompt
+    assert "MEMORY (" not in prompt_without_memory
+
+
+def test_build_clarify_prompt_notes_when_no_feature_matches(
+    app_context: AppContext,
+) -> None:
+    story = make_context_story(app_context, "Zebra quasar nebula.")
+
+    prompt = build_clarify_prompt(app_context, story)
+
+    assert "FEATURES" in prompt
+    assert "(no features.md section matched this story)" in prompt
+    assert "## Vendor adds a product" not in prompt
+    assert "VENDOR-ADD-1" not in prompt
+    assert "ADMIN-VENDOR-3" not in prompt
+
+
+def test_literal_secret_is_redacted_from_skill_and_memory_blocks(
+    app_context: AppContext, story: ContextStory
+) -> None:
+    secret = "ultra-private-skill-value-789"
+    redactor = SecretRedactor({"{{API_KEY}}": secret})
+    base = select_for_story(app_context, story.text)
+    selection = replace(
+        base,
+        skills=(
+            Skill(
+                name="leaky-skill",
+                description="Leaky skill.",
+                body=f"# Leaky Guide\n\nNever echo {secret}.",
+            ),
+        ),
+        memory=(
+            MemoryNote(
+                feature="VENDOR-ADD-7",
+                text=f"Observed leak: {secret}",
+            ),
+        ),
+    )
+
+    prompt = build_clarify_prompt(
+        app_context,
+        story,
+        redactor=redactor,
+        selection=selection,
+    )
+
+    assert secret not in prompt
+    assert prompt.count("{{API_KEY}}") >= 2
+    assert "## leaky-skill" in prompt
+    assert "- VENDOR-ADD-7:" in prompt
 
 
 # 5. a literal secret is redacted in the prompt and in returned questions

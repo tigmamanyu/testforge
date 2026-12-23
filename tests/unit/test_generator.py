@@ -238,6 +238,23 @@ def test_prompt_redacts_a_literal_secret_in_the_spec() -> None:
     assert "literal-secret" not in prompt
 
 
+def test_yaml_prompt_includes_matched_builtin_skills() -> None:
+    prompt = build_generation_prompt(make_story())
+
+    assert (
+        "BUILT-IN TESTING SKILLS (general guidance; lower authority than the "
+        "story and acceptance criteria):"
+    ) in prompt
+    assert "## authentication-and-state" in prompt
+    assert "Never ask the model to invent credentials." in prompt
+    assert "description: Load when a test involves sign-in" not in prompt
+    assert "ACCEPTANCE CRITERIA (every id must be covered):" in prompt
+    assert "ac-1" in prompt
+    assert "ac-3" in prompt
+    assert "{{TEST_USERNAME}}" in prompt
+    assert "{{TEST_PASSWORD}}" in prompt
+
+
 def test_unknown_criterion_id_is_rejected() -> None:
     story = make_story()
     generated = valid_cases()

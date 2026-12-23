@@ -26,6 +26,8 @@ from webtest_agent.context import AppContext
 from webtest_agent.context_story import ContextStory
 from webtest_agent.models import NonEmptyStr, format_validation_error
 from webtest_agent.safety.redact import SecretRedactor
+from webtest_agent.selection import ContextSelection, select_for_story
+from webtest_agent.skill_set import SkillSet
 
 MAX_QUESTIONS = 3
 MAX_WHY_CHARS = 200
@@ -104,6 +106,10 @@ CLARIFY_SYSTEM_PROMPT: Final = """\
 You are a senior QA analyst reviewing a plain-English user story against the \
 application documents before test cases are written.
 
+The prompt contains the APP CONTEXT, the selected relevant FEATURES sections, \
+any KNOWN BUGS, relevant built-in SKILLS and the USER STORY. SKILLS are general \
+testing guidance only; they rank below the story and the application documents.
+
 RULES
 - Ask a question ONLY when the story or the documents leave a real gap that \
 would force the test author to guess. Real gaps include: a missing expected \
@@ -131,29 +137,57 @@ def build_clarify_prompt(
     story: ContextStory,
     *,
     redactor: SecretRedactor | None = None,
+    selection: ContextSelection | None = None,
+    skill_set: SkillSet | None = None,
 ) -> str:
-    """Render the context, feature rules and user story sent to Gemini."""
-    lines: list[str] = [
-        "APP CONTEXT",
-        context.app_md.strip(),
-        "",
-        "FEATURES",
-    ]
-    for feature in context.features:
-        lines.append(f"## {feature.title}")
-        for rule in feature.rules:
-            lines.append(f"- {rule.id}: {rule.text}")
+    """Render the selected context sections, skills and user story for Gemini."""
+    selected = selection or select_for_story(
+        context, story.text, skill_set=skill_set
+    )
+
+    feature_blocks: list[str] = []
+    for feature in selected.features:
+        lines = [f"## {feature.title}"]
+        lines.extend(f"- {rule.id}: {rule.text}" for rule in feature.rules)
         body = feature.body.strip()
         if body:
             lines.append(body)
-        lines.append("")
+        feature_blocks.append("\n".join(lines))
+    features_text = (
+        "\n\n".join(feature_blocks)
+        if feature_blocks
+        else "(no features.md section matched this story)"
+    )
+
+    blocks: list[str] = [
+        "APP CONTEXT\n" + context.app_md.strip(),
+        "USER STORY\n" + story.text,
+        "FEATURES\n" + features_text,
+    ]
 
     known_bugs = (context.known_bugs or "").strip()
     if known_bugs:
-        lines.extend(["KNOWN BUGS", known_bugs, ""])
+        blocks.append("KNOWN BUGS\n" + known_bugs)
 
-    lines.extend(["USER STORY", story.text])
-    text = "\n".join(lines)
+    if selected.skills:
+        skill_blocks = [
+            f"## {skill.name}\n{skill.body}" for skill in selected.skills
+        ]
+        blocks.append(
+            "SKILLS (built-in guidance; lower authority than APP CONTEXT, "
+            "FEATURES and USER STORY):\n" + "\n\n".join(skill_blocks)
+        )
+
+    if selected.memory:
+        memory_lines = [
+            f"- {note.feature}: {note.text}" for note in selected.memory
+        ]
+        blocks.append(
+            "MEMORY (related notes; lower authority than the story and "
+            "application documents):\n" + "\n".join(memory_lines)
+        )
+
+    text = "\n\n".join(blocks)
     return redactor.redact(text) if redactor is not None else text
 
 
@@ -164,6 +198,8 @@ def find_gaps(
     model: QuestionModel,
     redactor: SecretRedactor | None = None,
     max_questions: int = MAX_QUESTIONS,
+    selection: ContextSelection | None = None,
+    skill_set: SkillSet | None = None,
 ) -> list[ClarifyingQuestion]:
     """Ask the model for real gaps in ``story`` and normalise its questions.
 
@@ -172,7 +208,16 @@ def find_gaps(
     ``provider_error=False``.
     """
     active_redactor = redactor or SecretRedactor()
-    prompt = build_clarify_prompt(context, story, redactor=redactor)
+    selected = selection or select_for_story(
+        context, story.text, skill_set=skill_set
+    )
+    prompt = build_clarify_prompt(
+        context,
+        story,
+        redactor=redactor,
+        selection=selected,
+        skill_set=skill_set,
+    )
     try:
         raw = model.invoke(
             [

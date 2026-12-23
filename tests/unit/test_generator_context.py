@@ -12,7 +12,7 @@ import pytest
 from webtest_agent import clarify as clarify_module
 from webtest_agent import generator as generator_module
 from webtest_agent.clarify import Answer
-from webtest_agent.context import AppContext, load_app_context
+from webtest_agent.context import AppContext, load_app_context, parse_features
 from webtest_agent.context_story import ContextStory, make_context_story
 from webtest_agent.generator import (
     CONTEXT_GENERATION_SYSTEM_PROMPT,
@@ -27,6 +27,8 @@ from webtest_agent.generator import (
     TestCaseGenerator as Generator,
 )
 from webtest_agent.safety.redact import SecretRedactor
+from webtest_agent.selection import ContextSelection, MemoryNote
+from webtest_agent.skill_set import Skill, SkillSet
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_CONTEXT = REPO_ROOT / "tests" / "fixtures" / "app-context"
@@ -151,8 +153,133 @@ def test_prompt_contains_documents_story_data_and_answers(
     assert "{{ADMIN_PASSWORD}}" in prompt
     assert "Generate between 1 and 5" in prompt
     assert "Aim for about 3" in prompt
-    assert "acceptance criterion" not in prompt.lower()
-    assert "acceptance criteria" not in prompt.lower()
+    assert "ACCEPTANCE CRITERIA (every id must be covered)" not in prompt
+
+
+def test_prompt_selects_matching_features_skills_and_keeps_story_data(
+    app_context: AppContext,
+) -> None:
+    synthetic = parse_features(
+        "## Checkout summary\n"
+        "Tags: checkout, payments\n"
+        "\n"
+        "Checkout and payments prose.\n"
+        "\n"
+        "- CHECKOUT-1: Payment summary shows the total.\n"
+    )
+    focused = replace(app_context, features=(*synthetic, *app_context.features))
+    story = make_context_story(focused, STORY_TEXT)
+    answers = (
+        Answer(question="Which account adds the product?", answer="the vendor account"),
+    )
+
+    prompt = build_context_generation_prompt(
+        focused, story, config=CONFIG, answers=answers
+    )
+
+    assert "APP CONTEXT (app.md):" in prompt
+    assert "KNOWN BUGS (known-bugs.md):" in prompt
+    assert "FEATURES (features.md):" in prompt
+    assert "## Vendor adds a product" in prompt
+    assert "## Admin reviews vendors" in prompt
+    assert "VENDOR-ADD-1" in prompt
+    assert "ADMIN-VENDOR-3" in prompt
+    assert "Checkout summary" not in prompt
+    assert "CHECKOUT-1" not in prompt
+    assert (
+        "SKILLS (built-in guidance; lower authority than APP CONTEXT, "
+        "FEATURES, KNOWN BUGS and USER STORY):"
+    ) in prompt
+    assert "## browser-interactions" in prompt
+    assert "Forms and validation" in prompt
+    assert f"USER STORY ({story.id}):" in prompt
+    assert STORY_TEXT in prompt
+    assert "TESTER ANSWERS (clarifications):" in prompt
+    assert "A: the vendor account" in prompt
+    assert "TEST DATA AVAILABLE" in prompt
+    assert "{{VENDOR_USERNAME}}" in prompt
+    assert "Generate between 1 and 5" in prompt
+
+
+def test_explicit_selection_is_honored_and_forwarded(
+    monkeypatch: pytest.MonkeyPatch, app_context: AppContext, story: ContextStory
+) -> None:
+    note = MemoryNote(
+        feature="VENDOR-ADD-7",
+        text="Confirmed boundary: empty product name blocks submission.",
+    )
+    selection = ContextSelection(
+        features=(app_context.features[0],),
+        skills=(),
+        memory=(note,),
+        skill_set_version="test+explicit",
+    )
+
+    def fail_if_reselected(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a supplied selection must not be re-resolved")
+
+    monkeypatch.setattr(generator_module, "select_for_story", fail_if_reselected)
+
+    prompt = build_context_generation_prompt(
+        app_context, story, selection=selection
+    )
+    assert "## Vendor adds a product" in prompt
+    assert "## Admin reviews vendors" not in prompt
+    assert "- VENDOR-ADD-7: Confirmed boundary:" in prompt
+
+    model = FakeStructuredModel(valid_cases())
+    cases = make_generator(model).generate_from_context(story, selection=selection)
+
+    assert len(cases) == 3
+    assert len(model.calls) == 1
+    sent_prompt = model.calls[0][1].content
+    assert "## Admin reviews vendors" not in sent_prompt
+    assert (
+        "Confirmed boundary: empty product name blocks submission." in sent_prompt
+    )
+
+
+def test_generate_from_context_forwards_an_injected_skill_set(
+    monkeypatch: pytest.MonkeyPatch, app_context: AppContext, story: ContextStory
+) -> None:
+    custom = SkillSet(
+        skills=(
+            Skill(
+                name="vendor-workflow-skill",
+                description="Load for vendor workflows.",
+                body="# Vendor Workflow Guidance\n\nCheck vendor forms carefully.",
+            ),
+        ),
+        version="test+skills",
+    )
+
+    def fail_if_default_loaded() -> SkillSet:
+        raise AssertionError("the injected skill set must be used")
+
+    monkeypatch.setattr(generator_module, "get_skill_set", fail_if_default_loaded)
+    model = FakeStructuredModel(valid_cases())
+
+    cases = make_generator(model).generate_from_context(story, skill_set=custom)
+
+    assert len(cases) == 3
+    assert len(model.calls) == 1
+    prompt = model.calls[0][1].content
+    assert "## vendor-workflow-skill" in prompt
+    assert "Check vendor forms carefully." in prompt
+
+
+def test_prompt_notes_when_no_feature_matches(app_context: AppContext) -> None:
+    story = make_context_story(app_context, "Zebra quasar nebula.")
+
+    prompt = build_context_generation_prompt(app_context, story)
+
+    assert "FEATURES (features.md):" in prompt
+    assert "(no features.md section matched this story)" in prompt
+    assert "## Vendor adds a product" not in prompt
+    assert "VENDOR-ADD-1" not in prompt
+    assert "ADMIN-VENDOR-3" not in prompt
+    assert "SKILLS (" not in prompt
+    assert "MEMORY (" not in prompt
 
 
 # 2. Redaction

@@ -37,6 +37,12 @@ from webtest_agent.context import AppContext
 from webtest_agent.context_story import ContextStory
 from webtest_agent.models import Expectation, Story, TestCase, format_validation_error
 from webtest_agent.safety.redact import SecretRedactor
+from webtest_agent.selection import (
+    ContextSelection,
+    match_skills,
+    select_for_story,
+)
+from webtest_agent.skill_set import SkillSet, get_skill_set
 
 CaseCategory = Literal["positive", "negative", "boundary"]
 
@@ -205,17 +211,23 @@ TEST DATA).
 
 AUTHORITY
 - Follow the hard constraints in APP CONTEXT first (for example, never trigger \
-a real payment). Next comes the USER STORY, then the rules in FEATURES, then \
-KNOWN BUGS, skills and memory.
+a real payment). Next comes the USER STORY, then FEATURES, then KNOWN BUGS, \
+then built-in SKILLS, then memory.
+- Only the relevant FEATURES sections selected for this story are included; \
+rule IDs in `rule_ids` must come from the rules shown in those FEATURES \
+sections, never from an unshown section or invention.
+- Built-in SKILLS are general testing guidance only and rank below the story \
+and the application documents.
 - Expectations come from the story or the documents, never from assuming what \
 the app currently does.
 - Never propose tests for anything KNOWN BUGS / DO NOT TEST says not to test or \
 not to touch; do not duplicate a known bug as a new expectation.
 
 RULES
-- Each case lists in `rule_ids` the exact rule IDs from FEATURES it relies on; \
-never invent a rule ID. Copy each rule ID exactly as shown. An empty list is \
-allowed only for expectations taken directly from the user story.
+- Each case lists in `rule_ids` the exact rule IDs from the shown FEATURES \
+sections it relies on; never invent a rule ID. Copy each rule ID exactly as \
+shown. An empty list is allowed only for expectations taken directly from the \
+user story.
 - Include at least one positive (happy-path) case, at least one negative case \
 (an expected rejection or error path) and at least one boundary case (empty, \
 missing, minimum, maximum or otherwise edge input), including negative and \
@@ -300,6 +312,7 @@ def build_generation_prompt(
     *,
     config: GeneratorConfig | None = None,
     redactor: SecretRedactor | None = None,
+    skill_set: SkillSet | None = None,
 ) -> str:
     """Render the story brief sent to Gemini.
 
@@ -308,6 +321,17 @@ def build_generation_prompt(
     literal secret instead of a placeholder.
     """
     cfg = config or GeneratorConfig()
+    active_skill_set = skill_set or get_skill_set()
+    skill_query = "\n".join(
+        [
+            story.title,
+            story.user_story,
+            *story.preconditions,
+            *(criterion.criterion for criterion in story.acceptance_criteria),
+            *story.tags,
+        ]
+    )
+    matched_skills = match_skills(active_skill_set, skill_query)
     criteria = "\n".join(
         f"- {criterion.id}: {criterion.criterion}{_format_expectation(criterion.expect)}"
         for criterion in story.acceptance_criteria
@@ -345,6 +369,18 @@ def build_generation_prompt(
             lines.append(f"- Known routes: {routes}")
         if story.hints.out_of_scope:
             lines.append(f"- Out of scope: {'; '.join(story.hints.out_of_scope)}")
+    if matched_skills:
+        skill_sections = "\n\n".join(
+            f"## {skill.name}\n{skill.body}" for skill in matched_skills
+        )
+        lines.extend(
+            [
+                "",
+                "BUILT-IN TESTING SKILLS (general guidance; lower authority "
+                "than the story and acceptance criteria):",
+                skill_sections,
+            ]
+        )
     lines.extend(
         [
             "",
@@ -375,41 +411,72 @@ def build_context_generation_prompt(
     config: GeneratorConfig | None = None,
     redactor: SecretRedactor | None = None,
     answers: Sequence[Answer] = (),
+    selection: ContextSelection | None = None,
+    skill_set: SkillSet | None = None,
 ) -> str:
     """Render the context-mode brief sent to Gemini.
 
-    Module 1 sends the whole bounded ``features.md``; selective section
-    loading is Module 2's job. Secrets stay placeholders and the finished
-    text is redacted as a second line of defence.
+    Only the app context, the selected relevant ``features.md`` sections,
+    matched built-in skills and optional related memory notes are sent; the
+    story always comes before features, skills and memory in authority order.
+    Secrets stay placeholders and the finished text is redacted as a second
+    line of defence.
     """
     cfg = config or GeneratorConfig()
+    selected = selection or select_for_story(
+        context, story.text, skill_set=skill_set
+    )
     feature_blocks = [
-        f"## {feature.title}\n{feature.body}" for feature in context.features
+        f"## {feature.title}\n{feature.body}" for feature in selected.features
     ]
-    lines = [
-        "APP CONTEXT (app.md):",
-        context.app_md.strip(),
-        "",
-        "FEATURES (features.md):",
-        "\n\n".join(feature_blocks),
+    features_text = (
+        "\n\n".join(feature_blocks)
+        if feature_blocks
+        else "(no features.md section matched this story)"
+    )
+
+    blocks: list[str] = [
+        "APP CONTEXT (app.md):\n" + context.app_md.strip(),
+        f"USER STORY ({story.id}):\n{story.text}",
     ]
+    if answers:
+        blocks.append(
+            "TESTER ANSWERS (clarifications):\n" + format_answers(answers)
+        )
+    blocks.append("FEATURES (features.md):\n" + features_text)
+
     known_bugs = (context.known_bugs or "").strip()
     if known_bugs:
-        lines.extend(["", "KNOWN BUGS (known-bugs.md):", known_bugs])
-    lines.extend(["", f"USER STORY ({story.id}):", story.text])
-    if answers:
-        lines.extend(["", "TESTER ANSWERS (clarifications):", format_answers(answers)])
-    lines.extend(
-        [
-            "",
-            "TEST DATA AVAILABLE (placeholders are substituted by the browser tools):",
-            format_test_data(context.test_data, redactor=redactor),
-            "",
-            "REQUEST",
-            f"Generate between 1 and {cfg.max_cases} test cases. Aim for about "
-            f"{cfg.target_cases} cases; fewer is fine for a small story.",
+        blocks.append("KNOWN BUGS (known-bugs.md):\n" + known_bugs)
+
+    if selected.skills:
+        skill_blocks = [
+            f"## {skill.name}\n{skill.body}" for skill in selected.skills
         ]
+        blocks.append(
+            "SKILLS (built-in guidance; lower authority than APP CONTEXT, "
+            "FEATURES, KNOWN BUGS and USER STORY):\n" + "\n\n".join(skill_blocks)
+        )
+
+    if selected.memory:
+        memory_lines = [
+            f"- {note.feature}: {note.text}" for note in selected.memory
+        ]
+        blocks.append(
+            "MEMORY (related notes; lower authority than the story and "
+            "application documents):\n" + "\n".join(memory_lines)
+        )
+
+    blocks.append(
+        "TEST DATA AVAILABLE (placeholders are substituted by the browser tools):\n"
+        + format_test_data(context.test_data, redactor=redactor)
     )
+
+    request_lines = [
+        "REQUEST",
+        f"Generate between 1 and {cfg.max_cases} test cases. Aim for about "
+        f"{cfg.target_cases} cases; fewer is fine for a small story.",
+    ]
     requirements: list[str] = []
     if cfg.require_negative:
         requirements.append("Include at least one case with category `negative`.")
@@ -418,8 +485,10 @@ def build_context_generation_prompt(
             "Include at least one case with category `boundary` (empty, missing, "
             "minimum, maximum or otherwise edge input)."
         )
-    lines.extend(f"- {requirement}" for requirement in requirements)
-    text = "\n".join(lines)
+    request_lines.extend(f"- {requirement}" for requirement in requirements)
+    blocks.append("\n".join(request_lines))
+
+    text = "\n\n".join(blocks)
     return redactor.redact(text) if redactor is not None else text
 
 
@@ -522,18 +591,25 @@ class TestCaseGenerator:
         story: ContextStory,
         *,
         answers: Sequence[Answer] = (),
+        selection: ContextSelection | None = None,
+        skill_set: SkillSet | None = None,
     ) -> list[TestCase]:
         """Return validated test cases for a plain-English story + app context.
 
         Uses the same attempt/repair loop as :meth:`generate`; unknown rule
         IDs and quality-gate failures trigger a repair retry.
         """
+        selected = selection or select_for_story(
+            story.context, story.text, skill_set=skill_set
+        )
         prompt = build_context_generation_prompt(
             story.context,
             story,
             config=self.config,
             redactor=self.redactor,
             answers=answers,
+            selection=selected,
+            skill_set=skill_set,
         )
         feedback = ""
         last_error: GenerationError | None = None
